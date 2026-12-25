@@ -2,10 +2,13 @@
 package mempool
 
 import (
+	"bytes"
+	"container/list"
 	"errors"
 	"math/big"
 	"sort"
 	"sync"
+	"time"
 
 	"galben.org/node/internal/config"
 	"galben.org/node/internal/identity"
@@ -37,13 +40,15 @@ type entry struct {
 	shortID    p2p.Short
 }
 
-func (e *entry) size() uint64 { return uint64(len(e.raw)) + 384 }
+func entrySize(raw []byte) uint64 { return uint64(len(raw)) + 384 }
+func (e *entry) size() uint64     { return entrySize(e.raw) }
 func (e *entry) higher(other *entry) bool {
 	return e.fee > other.fee || e.fee == other.fee && e.order < other.order
 }
 
 type Pool struct {
 	eviction                                           [indexCount]evictionIndex
+	rebase                                             sync.Mutex
 	mu                                                 sync.RWMutex
 	validator                                          *validation.Validator
 	parent                                             *state.View
@@ -52,8 +57,14 @@ type Pool struct {
 	pageIDs                                            []state.ID
 	short                                              map[p2p.Short][]*entry
 	priority                                           []*entry
-	indexRevision                                      uint64
+	pageChanges                                        []orderChange[state.ID]
+	priorityChanges                                    []orderChange[*entry]
+	retiredBytes                                       uint64
+	cache                                              CacheStats
 	slots                                              map[slot]*entry
+	waiting                                            map[state.ID]*list.Element
+	retries                                            list.List
+	reinsertion                                        ReinsertionStats
 }
 
 func New(v *validation.Validator, parent *state.View, limit uint64) *Pool {
@@ -67,17 +78,131 @@ func (p *Pool) Stats() (count int, used, pending, revision uint64) {
 }
 
 func (p *Pool) Add(tx transaction.Transaction, now uint64) validation.Result {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.add(tx, now)
+	return p.AddWithLock(tx, now, nil)
 }
 
-func (p *Pool) add(tx transaction.Transaction, now uint64) validation.Result {
-	ctx := transaction.Context{ChainID: p.parent.Config().ChainID}
-	id, err := ctx.Hash(tx)
+// AddWithLock takes the optional publication lock before the pool lock only
+// for confirmation. Arrival order is independent of signature completion.
+func (p *Pool) AddWithLock(tx transaction.Transaction, now uint64, publication sync.Locker) validation.Result {
+	p.mu.Lock()
+	parent := p.parent
+	p.order++
+	order := p.order
+	p.mu.Unlock()
+
+	raw, err := transaction.Marshal(tx)
 	if err != nil {
 		return validation.Result{Err: err}
 	}
+	owned, err := transaction.Unmarshal(raw)
+	if err != nil {
+		return validation.Result{Err: err}
+	}
+	ctx := transaction.Context{ChainID: parent.Config().ChainID}
+	id, err := ctx.Hash(owned)
+	if err != nil {
+		return validation.Result{Err: err}
+	}
+	p.mu.RLock()
+	duplicate := p.parent == parent && p.entries[id] != nil && p.waiting[id] == nil
+	p.mu.RUnlock()
+	if duplicate {
+		return validation.Result{Status: validation.Duplicate}
+	}
+	r := p.validator.ValidateTransaction(parent, owned, now)
+	var e *entry
+	if r.Status == validation.Valid || r.Status == validation.PendingFunding {
+		e = newEntry(id, owned, raw, order)
+	}
+
+	if publication != nil {
+		publication.Lock()
+		defer publication.Unlock()
+	}
+	p.mu.Lock()
+	if parent != p.parent && (e == nil || parent.Config().ChainID != p.parent.Config().ChainID) {
+		// No reusable verification. Pin the next parent for one final pass,
+		// leaving the pool available to unrelated readers and admissions.
+		p.mu.Unlock()
+		p.rebase.Lock()
+		defer p.rebase.Unlock()
+		parent = p.parent
+		ctx := transaction.Context{ChainID: parent.Config().ChainID}
+		id, err = ctx.Hash(owned)
+		if err != nil {
+			return validation.Result{Err: err}
+		}
+		r = p.validator.ValidateTransaction(parent, owned, now)
+		e = nil
+		if r.Status == validation.Valid || r.Status == validation.PendingFunding {
+			e = newEntry(id, owned, raw, order)
+		}
+		p.mu.Lock()
+	}
+	defer p.mu.Unlock()
+	if p.entries[id] != nil {
+		r = validation.Result{Status: validation.Duplicate}
+	} else if e != nil {
+		if parent != p.parent {
+			r = e.recheck(p.parent, owned, now)
+		}
+		if r.Status == validation.Valid || r.Status == validation.PendingFunding {
+			r = p.confirm(e, r, false)
+		}
+	}
+	p.finishAdmission(id, r)
+	return r
+}
+
+func (p *Pool) finishAdmission(id state.ID, r validation.Result) {
+	if waiting := p.waiting[id]; waiting != nil && admitted(r) {
+		p.removeRetry(waiting)
+		p.reinsertion.Recovered++
+	}
+}
+
+func (e *entry) recheck(parent *state.View, tx transaction.Transaction, now uint64) validation.Result {
+	if err := validation.CheckStandalone(parent, tx, now); err != nil {
+		return validation.Result{Err: err}
+	}
+	if e.withdrawal {
+		return validation.CheckWithdrawal(parent, e.address, e.timestamp, e.source, e.cost)
+	}
+	return validation.CheckTransfer(parent, e.address, e.timestamp, e.cost)
+}
+
+// Reinsert uses ordinary admission and retains only capacity failures.
+func (p *Pool) Reinsert(tx transaction.Transaction, now uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.add(tx, now, true)
+}
+
+func (p *Pool) add(tx transaction.Transaction, now uint64, detached bool) validation.Result {
+	ctx := transaction.Context{ChainID: p.parent.Config().ChainID}
+	id, err := ctx.Hash(tx)
+	if err != nil {
+		r := validation.Result{Err: err}
+		if detached {
+			p.reinsertion.record(r)
+		}
+		return r
+	}
+	waiting := p.waiting[id]
+	if detached && waiting != nil {
+		p.reinsertion.Coalesced++
+		return validation.Result{Status: validation.ResourceLimit, Err: validation.ErrCapacity}
+	}
+	r := p.admit(id, tx, now, detached)
+	if detached {
+		p.reinsertion.record(r)
+	} else {
+		p.finishAdmission(id, r)
+	}
+	return r
+}
+
+func (p *Pool) admit(id state.ID, tx transaction.Transaction, now uint64, retain bool) validation.Result {
 	if p.entries[id] != nil {
 		return validation.Result{Status: validation.Duplicate}
 	}
@@ -89,7 +214,11 @@ func (p *Pool) add(tx transaction.Transaction, now uint64) validation.Result {
 	if err != nil {
 		return validation.Result{Err: err}
 	}
-	e := &entry{shortID: p2p.ShortID(raw), id: id, raw: raw, order: p.order + 1, pending: r.Status == validation.PendingFunding}
+	return p.confirm(newEntry(id, tx, raw, p.order+1), r, retain)
+}
+
+func newEntry(id state.ID, tx transaction.Transaction, raw []byte, order uint64) *entry {
+	e := &entry{shortID: p2p.ShortID(raw), id: id, raw: raw, order: order}
 	switch x := tx.(type) {
 	case *transaction.Transfer:
 		e.until = x.ValidUntilHeight
@@ -110,30 +239,120 @@ func (p *Pool) add(tx transaction.Transaction, now uint64) validation.Result {
 		e.cost = x.Amount.Units()
 		e.slot = slot{x.RecipientAddress, x.Timestamp, true}
 	}
+	return e
+}
+
+func (p *Pool) confirm(e *entry, r validation.Result, retain bool) validation.Result {
+	e.pending = r.Status == validation.PendingFunding
 	old := p.slots[e.slot]
 	if old != nil {
-		if e.withdrawal || e.fee <= old.fee || !transaction.SamePayment(raw, old.raw) {
+		if e.withdrawal || e.fee <= old.fee || !transaction.SamePayment(e.raw, old.raw) {
 			return validation.Result{Err: ErrConflict}
 		}
 	}
 	if !p.insert(e, old) {
+		if retain {
+			p.enqueueRetry(e, time.Now())
+		}
 		return validation.Result{Status: validation.ResourceLimit, Err: validation.ErrCapacity}
 	}
-	p.order = e.order
+	p.order = max(p.order, e.order)
 	return r
 }
 
-func (p *Pool) sorted() []*entry {
+// CacheStats distinguishes full sorts from updates of already ordered views.
+type CacheStats struct {
+	PageBuilds, PageUpdates         uint64
+	PriorityBuilds, PriorityUpdates uint64
+	Added, Removed, FundingChanges  uint64
+}
+
+func (p *Pool) CacheStats() CacheStats {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.cache
+}
+
+type orderChange[T any] struct {
+	value T
+	add   bool
+}
+
+// Record only committed membership changes. Cold views incur no journal
+// allocations. A burst of changes falls back to one lazy sort per view.
+func (p *Pool) membership(e *entry, add bool) {
+	if add {
+		p.cache.Added++
+	} else {
+		p.cache.Removed++
+	}
+	if p.pageIDs != nil {
+		if len(p.pageChanges) >= min(1024, max(32, len(p.pageIDs)/4)) {
+			p.pageIDs, p.pageChanges = nil, nil
+		} else {
+			p.pageChanges = append(p.pageChanges, orderChange[state.ID]{e.id, add})
+		}
+	}
 	if p.priority != nil {
-		return p.priority
+		if !add {
+			p.retiredBytes += e.size()
+		}
+		// Bound the signed frames retained by a stale priority view.
+		if len(p.priorityChanges) >= min(1024, max(32, len(p.priority)/4)) || p.retiredBytes > min(p.limit/8, 4<<20) {
+			p.priority, p.priorityChanges, p.retiredBytes = nil, nil, 0
+		} else {
+			p.priorityChanges = append(p.priorityChanges, orderChange[*entry]{e, add})
+		}
 	}
-	a := make([]*entry, 0, len(p.entries))
-	for _, e := range p.entries {
-		a = append(a, e)
+}
+
+// Sort only the edits. Equal keys retain mutation order, so the final edit
+// wins even when a payment is removed and readmitted between reads.
+func mergeOrder[T any](base []T, changes []orderChange[T], size int, less func(T, T) bool) []T {
+	sort.SliceStable(changes, func(i, j int) bool { return less(changes[i].value, changes[j].value) })
+	out := make([]T, 0, size)
+	for i, change := range changes {
+		if i+1 < len(changes) && !less(change.value, changes[i+1].value) {
+			continue
+		}
+		pos := sort.Search(len(base), func(i int) bool { return !less(base[i], change.value) })
+		out = append(out, base[:pos]...)
+		base = base[pos:]
+		if len(base) > 0 && !less(change.value, base[0]) {
+			base = base[1:]
+		}
+		if change.add {
+			out = append(out, change.value)
+		}
 	}
-	sort.Slice(a, func(i, j int) bool { return a[i].higher(a[j]) })
-	p.priority = a
-	return a
+	return append(out, base...)
+}
+
+func priorityLess(a, b *entry) bool {
+	if a.fee == b.fee && a.order == b.order {
+		return bytes.Compare(a.id[:], b.id[:]) < 0
+	}
+	return a.higher(b)
+}
+
+func (p *Pool) sorted() []*entry {
+	if p.priority == nil {
+		a := make([]*entry, 0, len(p.entries))
+		for _, e := range p.entries {
+			a = append(a, e)
+		}
+		sort.Slice(a, func(i, j int) bool { return priorityLess(a[i], a[j]) })
+		p.priority = a
+		p.cache.PriorityBuilds++
+	} else if len(p.priorityChanges) > 0 {
+		// Candidates and the quota pass may still be traversing the old slice.
+		p.priority = mergeOrder(p.priority, p.priorityChanges, len(p.entries), priorityLess)
+		clear(p.priorityChanges)
+		p.priorityChanges = p.priorityChanges[:0]
+		p.retiredBytes = 0
+		p.cache.PriorityUpdates++
+	}
+	return p.priority
 }
 
 // Plan all evictions before altering the original set, including replacements.
@@ -183,7 +402,7 @@ func (p *Pool) insert(e, old *entry) bool {
 	}
 	p.track(e, true)
 	p.used, p.pending, p.withdrawals = used, pending, wd
-	p.priority = nil
+	p.membership(e, true)
 	p.short[e.shortID] = append(p.short[e.shortID], e)
 	p.entries[e.id] = e
 	p.slots[e.slot] = e
@@ -192,8 +411,7 @@ func (p *Pool) insert(e, old *entry) bool {
 }
 
 func (p *Pool) unlink(x *entry) {
-	p.priority = nil
-	p.pageIDs = nil
+	p.membership(x, false)
 	bucket := p.short[x.shortID]
 	for i, item := range bucket {
 		if item == x {
@@ -226,13 +444,12 @@ func (p *Pool) drop(e *entry) {
 }
 
 func (p *Pool) Rebase(parent *state.View, detached []transaction.Transaction, now uint64) {
+	p.rebase.Lock()
+	defer p.rebase.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	sameChain := p.parent.Config().ChainID == parent.Config().ChainID
 	p.parent = parent
-	if p.indexRevision == p.revision {
-		p.indexRevision++
-	}
 	p.revision++
 	for _, e := range p.entries {
 		wasPending := e.pending
@@ -241,12 +458,7 @@ func (p *Pool) Rebase(parent *state.View, detached []transaction.Transaction, no
 			continue
 		}
 		if wasPending != e.pending {
-			p.updateIndex(e, pendingEntries, e.pending)
-			if e.pending {
-				p.pending += e.size()
-			} else {
-				p.pending -= e.size()
-			}
+			p.fundingChanged(e)
 		}
 	}
 	// Preserve greedy admission order even when the remaining quota
@@ -263,8 +475,20 @@ func (p *Pool) Rebase(parent *state.View, detached []transaction.Transaction, no
 			}
 		}
 	}
+	for _, item := range p.waiting {
+		retry := item.Value.(*retryEntry)
+		if !sameChain || transaction.CheckValidity(parent.Height()+1, retry.until) != nil {
+			p.removeRetry(item)
+			p.reinsertion.Discarded++
+			if sameChain {
+				p.reinsertion.Expired++
+			} else {
+				p.reinsertion.Conflicts++
+			}
+		}
+	}
 	for _, tx := range detached {
-		p.add(tx, now)
+		p.add(tx, now, true)
 	}
 }
 

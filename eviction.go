@@ -51,3 +51,14 @@ func (p *Pool) track(e *entry, add bool) {
 		p.updateIndex(e, withdrawalEntries, add)
 	}
 }
+
+// Funding changes affect the pending quota, never the ID or fee order.
+func (p *Pool) fundingChanged(e *entry) {
+	p.updateIndex(e, pendingEntries, e.pending)
+	if e.pending {
+		p.pending += e.size()
+	} else {
+		p.pending -= e.size()
+	}
+	p.cache.FundingChanges++
+}

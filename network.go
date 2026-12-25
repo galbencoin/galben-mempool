@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"galben.org/node/internal/p2p"
 	"galben.org/node/internal/state"
+	"slices"
 	"sort"
 )
 
@@ -18,15 +19,37 @@ func (p *Pool) Raw(id state.ID) []byte {
 
 // Pagination is independent of compact block matching.
 func (p *Pool) index() {
-	if p.pageIDs != nil && p.revision == p.indexRevision {
+	if p.pageIDs == nil {
+		p.pageIDs = make([]state.ID, 0, len(p.entries))
+		for id := range p.entries {
+			p.pageIDs = append(p.pageIDs, id)
+		}
+		sort.Slice(p.pageIDs, func(i, j int) bool { return bytes.Compare(p.pageIDs[i][:], p.pageIDs[j][:]) < 0 })
+		p.cache.PageBuilds++
 		return
 	}
-	p.pageIDs = p.pageIDs[:0]
-	for id := range p.entries {
-		p.pageIDs = append(p.pageIDs, id)
+	if len(p.pageChanges) == 0 {
+		return
 	}
-	sort.Slice(p.pageIDs, func(i, j int) bool { return bytes.Compare(p.pageIDs[i][:], p.pageIDs[j][:]) < 0 })
-	p.indexRevision = p.revision
+	// Page returns copies. A single add, removal or replacement can reuse
+	// this backing array without affecting a caller's page.
+	if len(p.pageChanges) <= 2 {
+		for _, change := range p.pageChanges {
+			id := change.value
+			i := sort.Search(len(p.pageIDs), func(i int) bool { return bytes.Compare(p.pageIDs[i][:], id[:]) >= 0 })
+			if change.add {
+				p.pageIDs = slices.Insert(p.pageIDs, i, id)
+			} else {
+				p.pageIDs = slices.Delete(p.pageIDs, i, i+1)
+			}
+		}
+	} else {
+		p.pageIDs = mergeOrder(p.pageIDs, p.pageChanges, len(p.entries), func(a, b state.ID) bool {
+			return bytes.Compare(a[:], b[:]) < 0
+		})
+	}
+	p.pageChanges = p.pageChanges[:0]
+	p.cache.PageUpdates++
 }
 func (p *Pool) Page(cursor []byte) []state.ID {
 	p.mu.Lock()
