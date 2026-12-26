@@ -526,9 +526,7 @@ func (e *entry) eligible(parent *state.View, now uint64) bool {
 	if last, ok := parent.TransferHistory(e.address); ok && e.timestamp <= last.Timestamp {
 		return false
 	}
-	a := parent.Account(e.address)
-	funds := a.AvailableBalance.Units()
-	funds.Add(funds, a.LockedBalance.Units()).Add(funds, a.ImmatureBalance.Units())
+	funds := parent.NextFunds(e.address)
 	e.pending = funds.Cmp(e.cost) < 0
 	return true
 }
