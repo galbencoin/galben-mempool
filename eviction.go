@@ -1,6 +1,9 @@
 package mempool
 
-import "container/heap"
+import (
+	"container/heap"
+	"math/big"
+)
 
 const (
 	allEntries = iota
@@ -46,15 +49,38 @@ func (p *Pool) track(e *entry, add bool) {
 	p.updateIndex(e, allEntries, add)
 	if e.pending {
 		p.updateIndex(e, pendingEntries, add)
+	} else {
+		p.commit(e, add)
 	}
 	if e.withdrawal {
 		p.updateIndex(e, withdrawalEntries, add)
 	}
 }
 
-// Funding changes affect the pending quota, never the ID or fee order.
+// Total the cost of the funded transfers of each sender.
+func (p *Pool) commit(e *entry, add bool) {
+	if e.withdrawal {
+		return
+	}
+	n := p.committed[e.address]
+	if n == nil {
+		n = new(big.Int)
+		p.committed[e.address] = n
+	}
+	if add {
+		n.Add(n, e.cost)
+	} else {
+		n.Sub(n, e.cost)
+	}
+	if n.Sign() == 0 {
+		delete(p.committed, e.address)
+	}
+}
+
+// Funding changes affect the quota and the sender total, never the ID or fee order.
 func (p *Pool) fundingChanged(e *entry) {
 	p.updateIndex(e, pendingEntries, e.pending)
+	p.commit(e, !e.pending)
 	if e.pending {
 		p.pending += e.size()
 	} else {

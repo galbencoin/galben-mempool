@@ -20,17 +20,40 @@ const (
 // Attempts includes retries. Queued counts one admission per ID while it
 // remains outstanding. A later detachment after resolution starts a new cycle.
 // Discarded includes overflow, expiry and permanent validation failures.
+// Premature counts inclusion windows that start after the next height.
 type ReinsertionStats struct {
-	Accepted, Duplicates, Expired, Conflicts, PendingFunding, Capacity, Unexpected uint64
-	Attempts, Retries, Queued, Coalesced, Recovered, Discarded, Overflow          uint64
-	Waiting, WaitingBytes                                                        uint64
+	Accepted, Duplicates, Expired, Premature, Conflicts, PendingFunding, Capacity, Unexpected uint64
+	Attempts, Retries, Queued, Coalesced, Recovered, Discarded, Overflow                      uint64
+	Waiting, WaitingBytes                                                                     uint64
 }
 
 func admitted(r validation.Result) bool {
 	return r.Status == validation.Valid || r.Status == validation.PendingFunding || r.Status == validation.Duplicate
 }
 
-func (s *ReinsertionStats) record(r validation.Result) {
+// CheckValidity reports both ends of the inclusion window with one error.
+func (p *Pool) outsideWindow(until uint64) {
+	if p.parent.Height() >= until {
+		p.reinsertion.Expired++
+	} else {
+		p.reinsertion.Premature++
+	}
+}
+
+func validUntil(tx transaction.Transaction) uint64 {
+	switch x := tx.(type) {
+	case *transaction.Transfer:
+		return x.ValidUntilHeight
+	case *transaction.BatchTransfer:
+		return x.ValidUntilHeight
+	case *transaction.GenesisWithdrawal:
+		return x.ValidUntilHeight
+	}
+	return 0
+}
+
+func (p *Pool) record(r validation.Result, until uint64) {
+	s := &p.reinsertion
 	s.Attempts++
 	switch r.Status {
 	case validation.Valid:
@@ -45,7 +68,7 @@ func (s *ReinsertionStats) record(r validation.Result) {
 		s.Discarded++
 		switch {
 		case errors.Is(r.Err, transaction.ErrValidity):
-			s.Expired++
+			p.outsideWindow(until)
 		case errors.Is(r.Err, state.ErrHistory) || errors.Is(r.Err, state.ErrReserve) || errors.Is(r.Err, ErrConflict):
 			s.Conflicts++
 		default:
@@ -124,7 +147,7 @@ func (p *Pool) retryReinsertions(now uint64, clock time.Time) {
 			result = p.admit(r.id, tx, now, false)
 		}
 		p.reinsertion.Retries++
-		p.reinsertion.record(result)
+		p.record(result, r.until)
 		if result.Status == validation.ResourceLimit {
 			r.deferRetry(p.revision, clock)
 			continue

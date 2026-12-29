@@ -21,6 +21,9 @@ import (
 
 var ErrConflict = errors.New("conflicting transaction or insufficient fee increase")
 
+// Minimum relative fee increase for a replacement.
+const replacementFeePercent = 10
+
 type slot struct {
 	address    state.Address
 	timestamp  uint64
@@ -62,13 +65,14 @@ type Pool struct {
 	retiredBytes                                       uint64
 	cache                                              CacheStats
 	slots                                              map[slot]*entry
+	committed                                          map[state.Address]*big.Int
 	waiting                                            map[state.ID]*list.Element
 	retries                                            list.List
 	reinsertion                                        ReinsertionStats
 }
 
 func New(v *validation.Validator, parent *state.View, limit uint64) *Pool {
-	return &Pool{short: make(map[p2p.Short][]*entry), validator: v, parent: parent, limit: limit, entries: make(map[state.ID]*entry), slots: make(map[slot]*entry)}
+	return &Pool{short: make(map[p2p.Short][]*entry), validator: v, parent: parent, limit: limit, entries: make(map[state.ID]*entry), slots: make(map[slot]*entry), committed: make(map[state.Address]*big.Int)}
 }
 
 func (p *Pool) Stats() (count int, used, pending, revision uint64) {
@@ -184,7 +188,7 @@ func (p *Pool) add(tx transaction.Transaction, now uint64, detached bool) valida
 	if err != nil {
 		r := validation.Result{Err: err}
 		if detached {
-			p.reinsertion.record(r)
+			p.record(r, 0)
 		}
 		return r
 	}
@@ -195,7 +199,7 @@ func (p *Pool) add(tx transaction.Transaction, now uint64, detached bool) valida
 	}
 	r := p.admit(id, tx, now, detached)
 	if detached {
-		p.reinsertion.record(r)
+		p.record(r, validUntil(tx))
 	} else {
 		p.finishAdmission(id, r)
 	}
@@ -242,14 +246,35 @@ func newEntry(id state.ID, tx transaction.Transaction, raw []byte, order uint64)
 	return e
 }
 
+// The maximum fee always replaces a lower one.
+func replacementFee(fee uint64) uint64 {
+	return min(transaction.MaximumFee, fee+max(1, (fee*replacementFeePercent+99)/100))
+}
+
+// Validation checks each payment alone. Funded payments of one sender must
+// also fit together. A replacement releases the cost of the old payment.
+func (p *Pool) funded(e, old *entry) bool {
+	total := new(big.Int).Set(e.cost)
+	if n := p.committed[e.address]; n != nil {
+		total.Add(total, n)
+	}
+	if old != nil && !old.pending {
+		total.Sub(total, old.cost)
+	}
+	return total.Cmp(p.parent.NextFunds(e.address)) <= 0
+}
+
 func (p *Pool) confirm(e *entry, r validation.Result, retain bool) validation.Result {
-	e.pending = r.Status == validation.PendingFunding
 	old := p.slots[e.slot]
 	if old != nil {
-		if e.withdrawal || e.fee <= old.fee || !transaction.SamePayment(e.raw, old.raw) {
+		if e.withdrawal || e.fee <= old.fee || e.fee < replacementFee(old.fee) || !transaction.SamePayment(e.raw, old.raw) {
 			return validation.Result{Err: ErrConflict}
 		}
 	}
+	if r.Status == validation.Valid && !e.withdrawal && !p.funded(e, old) {
+		r = validation.Result{Status: validation.PendingFunding, Err: state.ErrBalance}
+	}
+	e.pending = r.Status == validation.PendingFunding
 	if !p.insert(e, old) {
 		if retain {
 			p.enqueueRetry(e, time.Now())
@@ -355,7 +380,13 @@ func (p *Pool) sorted() []*entry {
 	return p.priority
 }
 
+// Keep the remainder of the division without overflowing the product.
+func (p *Pool) pendingLimit() uint64 {
+	return p.limit/100*config.PendingFundingPercent + p.limit%100*config.PendingFundingPercent/100
+}
+
 // Plan all evictions before altering the original set, including replacements.
+// Pending entries only evict each other and leave before any funded transfer.
 func (p *Pool) insert(e, old *entry) bool {
 	used, pending, wd := p.used+e.size(), p.pending, p.withdrawals
 	if e.pending {
@@ -379,17 +410,20 @@ func (p *Pool) insert(e, old *entry) bool {
 	if old != nil {
 		remove(old)
 	}
-	capPending := p.limit / 100 * config.PendingFundingPercent
+	capPending := p.pendingLimit()
 	capWD := p.limit / 10
+	funded := !e.pending && !e.withdrawal
 	for pending > capPending || wd > capWD || used > p.limit {
 		kind := allEntries
 		if pending > capPending {
 			kind = pendingEntries
 		} else if wd > capWD {
 			kind = withdrawalEntries
+		} else if e.pending || funded && len(p.eviction[pendingEntries].items) > 0 {
+			kind = pendingEntries
 		}
 		a := p.eviction[kind].items
-		if len(a) == 0 || !e.higher(a[0]) {
+		if len(a) == 0 || !e.higher(a[0]) && !(funded && a[0].pending) {
 			for _, x := range victims {
 				p.track(x, true)
 			}
@@ -451,19 +485,35 @@ func (p *Pool) Rebase(parent *state.View, detached []transaction.Transaction, no
 	sameChain := p.parent.Config().ChainID == parent.Config().ChainID
 	p.parent = parent
 	p.revision++
+	var transfers []*entry
 	for _, e := range p.entries {
-		wasPending := e.pending
 		if !sameChain || !e.eligible(parent, now) {
 			p.drop(e)
-			continue
+		} else if !e.withdrawal {
+			transfers = append(transfers, e)
 		}
-		if wasPending != e.pending {
+	}
+	// Assign the funds of each sender in arrival order, as admission does.
+	sort.Slice(transfers, func(i, j int) bool { return transfers[i].order < transfers[j].order })
+	funds := make(map[state.Address]*big.Int)
+	for _, e := range transfers {
+		left := funds[e.address]
+		if left == nil {
+			left = parent.NextFunds(e.address)
+			funds[e.address] = left
+		}
+		pending := left.Cmp(e.cost) < 0
+		if !pending {
+			left.Sub(left, e.cost)
+		}
+		if pending != e.pending {
+			e.pending = pending
 			p.fundingChanged(e)
 		}
 	}
 	// Preserve greedy admission order even when the remaining quota
 	// can fit a smaller, lower-priority transaction.
-	if left := p.limit / 100 * config.PendingFundingPercent; p.pending > left {
+	if left := p.pendingLimit(); p.pending > left {
 		for _, e := range p.sorted() {
 			if !e.pending {
 				continue
@@ -481,7 +531,7 @@ func (p *Pool) Rebase(parent *state.View, detached []transaction.Transaction, no
 			p.removeRetry(item)
 			p.reinsertion.Discarded++
 			if sameChain {
-				p.reinsertion.Expired++
+				p.outsideWindow(retry.until)
 			} else {
 				p.reinsertion.Conflicts++
 			}
@@ -495,19 +545,22 @@ func (p *Pool) Rebase(parent *state.View, detached []transaction.Transaction, no
 // Snapshot returns independent copies in fee and arrival order.
 func (p *Pool) Snapshot(parent state.Hash) ([]transaction.Transaction, uint64, error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if parent != p.parent.Tip() {
+		p.mu.Unlock()
 		return nil, 0, state.ErrParent
 	}
-	result := make([]transaction.Transaction, 0, len(p.entries))
-	for _, e := range p.sorted() {
+	// Published lists and transaction bytes never change. Decode unlocked.
+	entries, revision := p.sorted(), p.revision
+	p.mu.Unlock()
+	result := make([]transaction.Transaction, 0, len(entries))
+	for _, e := range entries {
 		tx, err := transaction.Unmarshal(e.raw)
 		if err != nil {
 			return nil, 0, err
 		}
 		result = append(result, tx)
 	}
-	return result, p.revision, nil
+	return result, revision, nil
 }
 
 // Only entries admitted after full validation reach this path. All fields
@@ -523,29 +576,40 @@ func (e *entry) eligible(parent *state.View, now uint64) bool {
 		n, ok := parent.Reserve(e.source)
 		return ok && n.Units().Cmp(e.cost) >= 0
 	}
-	if last, ok := parent.TransferHistory(e.address); ok && e.timestamp <= last.Timestamp {
-		return false
-	}
-	funds := parent.NextFunds(e.address)
-	e.pending = funds.Cmp(e.cost) < 0
-	return true
+	last, ok := parent.TransferHistory(e.address)
+	return !ok || e.timestamp > last.Timestamp
 }
 
-// Candidates reads immutable transaction bytes in priority order.
+// Candidates reads immutable transaction bytes in priority order. Each turn
+// yields the oldest remaining entry of the same replay history, so a newer
+// payment never invalidates an older one that was left behind.
 // A single consumer advances the two independent cursors.
 type Candidates struct {
 	entries                []*entry
+	histories              map[slot][]*entry
 	transfers, withdrawals int
 }
 
 func (p *Pool) Candidates(parent state.Hash) (*Candidates, uint64, error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if parent != p.parent.Tip() {
+		p.mu.Unlock()
 		return nil, 0, state.ErrParent
 	}
-	return &Candidates{entries: p.sorted()}, p.revision, nil
+	entries, revision := p.sorted(), p.revision
+	p.mu.Unlock()
+	c := &Candidates{entries: entries, histories: make(map[slot][]*entry)}
+	for _, e := range entries {
+		c.histories[e.history()] = append(c.histories[e.history()], e)
+	}
+	for _, group := range c.histories {
+		sort.Slice(group, func(i, j int) bool { return group[i].timestamp < group[j].timestamp })
+	}
+	return c, revision, nil
 }
+
+// All entries sharing a replay history map to the same key.
+func (e *entry) history() slot { return slot{address: e.address, withdrawal: e.withdrawal} }
 
 func (c *Candidates) Next(withdrawal bool) (transaction.Transaction, error) {
 	i := &c.transfers
@@ -556,7 +620,9 @@ func (c *Candidates) Next(withdrawal bool) (transaction.Transaction, error) {
 		e := c.entries[*i]
 		(*i)++
 		if e.withdrawal == withdrawal {
-			return transaction.Unmarshal(e.raw)
+			group := c.histories[e.history()]
+			c.histories[e.history()] = group[1:]
+			return transaction.Unmarshal(group[0].raw)
 		}
 	}
 	return nil, nil

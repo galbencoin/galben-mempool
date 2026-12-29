@@ -17,6 +17,14 @@ func (p *Pool) Raw(id state.ID) []byte {
 	return nil
 }
 
+// PendingFunding reports whether an admitted entry lacks funds.
+func (p *Pool) PendingFunding(id state.ID) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	e := p.entries[id]
+	return e != nil && e.pending
+}
+
 // Pagination is independent of compact block matching.
 func (p *Pool) index() {
 	if p.pageIDs == nil {
