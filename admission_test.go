@@ -173,7 +173,7 @@ func TestAdmission(t *testing.T) {
 	forged.Signature[0] ^= 1
 	expect(t, p.Add(forged, now), validation.Invalid, identity.ErrSignature)
 	expect(t, p.Add(f.pay(keys[1], to, 10, 1, 1000, 10), now), validation.Invalid, transaction.ErrValidity)
-	expect(t, p.Add(f.pay(keys[1], to, now+61, 20, 1000, 10), now), validation.Invalid, transaction.ErrTimestamp)
+	expect(t, p.Add(f.pay(keys[1], to, now+protocol.MaxFutureTimestamp+1, 20, 1000, 10), now), validation.Invalid, transaction.ErrTimestamp)
 	expect(t, p.Add(f.withdraw(state.Address{7}, 0, 20, 1000), now), validation.Valid, nil)
 	batch := must(transaction.NewBatchTransfer(20, 20, keys[1].PublicKey(), []transaction.Recipient{{RecipientAddress: to, Amount: units(1)}, {RecipientAddress: state.Address{6}, Amount: units(2)}}, units(3)))
 	f.sign(batch, keys[1])

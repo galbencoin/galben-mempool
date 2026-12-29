@@ -485,9 +485,10 @@ func (p *Pool) Rebase(parent *state.View, detached []transaction.Transaction, no
 	sameChain := p.parent.Config().ChainID == parent.Config().ChainID
 	p.parent = parent
 	p.revision++
+	capacity := validation.StandaloneCapacity(parent)
 	var transfers []*entry
 	for _, e := range p.entries {
-		if !sameChain || !e.eligible(parent, now) {
+		if !sameChain || len(e.raw) > capacity || !e.eligible(parent, now) {
 			p.drop(e)
 		} else if !e.withdrawal {
 			transfers = append(transfers, e)
@@ -527,10 +528,11 @@ func (p *Pool) Rebase(parent *state.View, detached []transaction.Transaction, no
 	}
 	for _, item := range p.waiting {
 		retry := item.Value.(*retryEntry)
-		if !sameChain || transaction.CheckValidity(parent.Height()+1, retry.until) != nil {
+		outside := transaction.CheckValidity(parent.Height()+1, retry.until) != nil
+		if !sameChain || outside || len(retry.raw) > capacity {
 			p.removeRetry(item)
 			p.reinsertion.Discarded++
-			if sameChain {
+			if sameChain && outside {
 				p.outsideWindow(retry.until)
 			} else {
 				p.reinsertion.Conflicts++
