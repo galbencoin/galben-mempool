@@ -164,21 +164,21 @@ func TestAdmission(t *testing.T) {
 	now := uint64(1000)
 	p := New(f.v, v, 1<<20)
 	to := state.Address{5}
-	valid := f.pay(keys[0], to, 10, 20, 1000, 10)
+	valid := f.pay(keys[0], to, 10, 20, 10_000, 10)
 	expect(t, p.Add(valid, now), validation.Valid, nil)
 	expect(t, p.Add(valid, now), validation.Duplicate, nil)
-	expect(t, p.Add(f.pay(must(identity.GenerateKey()), to, 10, 20, 1000, 10), now), validation.PendingFunding, state.ErrBalance)
-	expect(t, p.Add(f.pay(keys[0], state.Address{6}, 10, 20, 1000, 20), now), validation.Invalid, ErrConflict)
-	forged := f.pay(keys[1], to, 10, 20, 1000, 10)
+	expect(t, p.Add(f.pay(must(identity.GenerateKey()), to, 10, 20, 10_000, 10), now), validation.PendingFunding, state.ErrBalance)
+	expect(t, p.Add(f.pay(keys[0], state.Address{6}, 10, 20, 10_000, 20), now), validation.Invalid, ErrConflict)
+	forged := f.pay(keys[1], to, 10, 20, 10_000, 10)
 	forged.Signature[0] ^= 1
 	expect(t, p.Add(forged, now), validation.Invalid, identity.ErrSignature)
-	expect(t, p.Add(f.pay(keys[1], to, 10, 1, 1000, 10), now), validation.Invalid, transaction.ErrValidity)
-	expect(t, p.Add(f.pay(keys[1], to, now+protocol.MaxFutureTimestamp+1, 20, 1000, 10), now), validation.Invalid, transaction.ErrTimestamp)
-	expect(t, p.Add(f.withdraw(state.Address{7}, 0, 20, 1000), now), validation.Valid, nil)
-	batch := must(transaction.NewBatchTransfer(20, 20, keys[1].PublicKey(), []transaction.Recipient{{RecipientAddress: to, Amount: units(1)}, {RecipientAddress: state.Address{6}, Amount: units(2)}}, units(3)))
+	expect(t, p.Add(f.pay(keys[1], to, 10, 1, 10_000, 10), now), validation.Invalid, transaction.ErrValidity)
+	expect(t, p.Add(f.pay(keys[1], to, now+protocol.MaxFutureTimestamp+1, 20, 10_000, 10), now), validation.Invalid, transaction.ErrTimestamp)
+	expect(t, p.Add(f.withdraw(state.Address{7}, 0, 20, 10_000), now), validation.Valid, nil)
+	batch := must(transaction.NewBatchTransfer(20, 20, keys[1].PublicKey(), []transaction.Recipient{{RecipientAddress: to, Amount: units(10_000)}, {RecipientAddress: state.Address{6}, Amount: units(20_000)}}, units(3)))
 	f.sign(batch, keys[1])
 	expect(t, p.Add(batch, now), validation.Valid, nil)
-	if e := p.entries[f.hash(batch)]; e.cost.Int64() != 6 || p.PendingFunding(e.id) || len(p.entries) != 4 {
+	if e := p.entries[f.hash(batch)]; e.cost.Int64() != 30_003 || p.PendingFunding(e.id) || len(p.entries) != 4 {
 		t.Fatal("batch cost or membership")
 	}
 	checkPool(t, p)
@@ -186,10 +186,10 @@ func TestAdmission(t *testing.T) {
 
 func TestReplacementFee(t *testing.T) {
 	f := setup()
-	v, keys := f.fund(t, 11_000)
+	v, keys := f.fund(t, 20_000)
 	p := New(f.v, v, 1<<20)
 	add := func(ts uint64, fee int64) validation.Result {
-		return p.Add(f.pay(keys[0], state.Address{5}, ts, 20, 1000, fee), block.MinimumBlockInterval)
+		return p.Add(f.pay(keys[0], state.Address{5}, ts, 20, 10_000, fee), block.MinimumBlockInterval)
 	}
 	expect(t, add(10, 100), validation.Valid, nil)
 	original := p.slots[slot{address: identity.DeriveAddress(keys[0].PublicKey()), timestamp: 10}]
@@ -203,7 +203,7 @@ func TestReplacementFee(t *testing.T) {
 	// payment once, so its previous version must not count.
 	expect(t, add(10, transaction.MaximumFee), validation.Valid, nil)
 	checkPool(t, p)
-	if len(p.entries) != 1 || p.committed[original.address].Int64() != 11_000 {
+	if len(p.entries) != 1 || p.committed[original.address].Int64() != 20_000 {
 		t.Fatal("replaced payment still counted")
 	}
 	steps := 0
@@ -221,11 +221,11 @@ func TestReplacementFee(t *testing.T) {
 
 func TestSenderFunds(t *testing.T) {
 	f := setup()
-	v, keys := f.fund(t, 3300)
+	v, keys := f.fund(t, 30_300)
 	p := New(f.v, v, 1<<20)
 	var payments []*transaction.Transfer
 	for i := range uint64(4) {
-		payments = append(payments, f.pay(keys[0], state.Address{5}, 10+i, 20, 1000, 100))
+		payments = append(payments, f.pay(keys[0], state.Address{5}, 10+i, 20, 10_000, 100))
 	}
 	for i, tx := range payments {
 		status, err := validation.Valid, error(nil)
@@ -251,9 +251,9 @@ func TestSenderFunds(t *testing.T) {
 // One account with no funds, or with funds for a single payment, must not
 // displace funded payments even when it always offers the maximum fee.
 func TestPendingFlood(t *testing.T) {
-	for _, balance := range []int64{0, transaction.MaximumFee + 1} {
+	for _, balance := range []int64{0, transaction.MaximumFee + transaction.MinimumPayment} {
 		f := setup()
-		values := []int64{10_000, 10_000, 10_000, 100_000}
+		values := []int64{20_000, 20_000, 20_000, 2_000_000}
 		if balance != 0 {
 			values = append(values, balance)
 		}
@@ -266,13 +266,13 @@ func TestPendingFlood(t *testing.T) {
 		p := New(f.v, v, 40*transferEntrySize)
 		var legitimate []state.ID
 		for _, key := range keys[:3] {
-			tx := f.pay(key, state.Address{5}, 10, 20, 1000, transaction.MinimumFee)
+			tx := f.pay(key, state.Address{5}, 10, 20, 10_000, transaction.MinimumFee)
 			expect(t, p.Add(tx, now), validation.Valid, nil)
 			legitimate = append(legitimate, f.hash(tx))
 		}
 		funded := 0
 		for i := range uint64(60) {
-			if p.Add(f.pay(attacker, state.Address{6}, 10+i, 20, 1, transaction.MaximumFee), now).Status == validation.Valid {
+			if p.Add(f.pay(attacker, state.Address{6}, 10+i, 20, transaction.MinimumPayment, transaction.MaximumFee), now).Status == validation.Valid {
 				funded++
 			}
 		}
@@ -282,9 +282,9 @@ func TestPendingFlood(t *testing.T) {
 		checkPool(t, p)
 		// Fill the pool with funded payments. They evict every pending entry.
 		for i := 0; p.pending != 0 || p.used+transferEntrySize <= p.limit; i++ {
-			expect(t, p.Add(f.pay(keys[3], state.Address{5}, 10+uint64(i), 20, 1, 2), now), validation.Valid, nil)
+			expect(t, p.Add(f.pay(keys[3], state.Address{5}, 10+uint64(i), 20, transaction.MinimumPayment, 2), now), validation.Valid, nil)
 		}
-		expect(t, p.Add(f.pay(attacker, state.Address{6}, 90, 20, 1, transaction.MaximumFee), now), validation.ResourceLimit, validation.ErrCapacity)
+		expect(t, p.Add(f.pay(attacker, state.Address{6}, 90, 20, transaction.MinimumPayment, transaction.MaximumFee), now), validation.ResourceLimit, validation.ErrCapacity)
 		for _, id := range legitimate {
 			if p.entries[id] == nil {
 				t.Fatal("funded payment evicted")
@@ -300,32 +300,32 @@ func TestFailedAdmissionKeepsTotals(t *testing.T) {
 	now := uint64(1000)
 	p := New(f.v, v, 2*transferEntrySize)
 	for i := range uint64(2) {
-		expect(t, p.Add(f.pay(keys[0], state.Address{5}, 10+i, 20, 1000, 50), now), validation.Valid, nil)
+		expect(t, p.Add(f.pay(keys[0], state.Address{5}, 10+i, 20, 10_000, 50), now), validation.Valid, nil)
 	}
-	expect(t, p.Add(f.pay(keys[1], state.Address{5}, 10, 20, 1000, 50), now), validation.ResourceLimit, validation.ErrCapacity)
+	expect(t, p.Add(f.pay(keys[1], state.Address{5}, 10, 20, 10_000, 50), now), validation.ResourceLimit, validation.ErrCapacity)
 	checkPool(t, p)
-	expect(t, p.Add(f.pay(keys[1], state.Address{5}, 10, 20, 1000, 51), now), validation.Valid, nil)
+	expect(t, p.Add(f.pay(keys[1], state.Address{5}, 10, 20, 10_000, 51), now), validation.Valid, nil)
 	checkPool(t, p)
-	if len(p.entries) != 2 || p.committed[identity.DeriveAddress(keys[0].PublicKey())].Int64() != 1050 {
+	if len(p.entries) != 2 || p.committed[identity.DeriveAddress(keys[0].PublicKey())].Int64() != 10_050 {
 		t.Fatal("evicted payment still counted")
 	}
 }
 
 func TestRebaseMatchesNewPool(t *testing.T) {
 	f := setup()
-	parent, keys := f.fund(t, 2500, 5000)
+	parent, keys := f.fund(t, 30_000, 50_000)
 	now := uint64(1000)
 	poor := must(identity.GenerateKey())
-	first := f.pay(keys[0], identity.DeriveAddress(poor.PublicKey()), 10, 20, 1000, 1)
+	first := f.pay(keys[0], identity.DeriveAddress(poor.PublicKey()), 10, 20, 15_000, 1)
 	txs := []transaction.Transaction{
 		first,
-		f.pay(keys[0], state.Address{5}, 11, 20, 1000, 100),
-		f.pay(keys[0], state.Address{5}, 12, 20, 1000, 200),
-		f.pay(keys[1], state.Address{5}, 10, 2, 1000, 300),
-		f.pay(keys[1], state.Address{5}, 11, 20, 1000, 1),
-		f.pay(poor, state.Address{5}, 10, 20, 900, 1),
-		f.pay(poor, state.Address{5}, 11, 20, 900, 2),
-		f.withdraw(state.Address{7}, 0, 20, 1000),
+		f.pay(keys[0], state.Address{5}, 11, 20, 10_000, 100),
+		f.pay(keys[0], state.Address{5}, 12, 20, 10_000, 200),
+		f.pay(keys[1], state.Address{5}, 10, 2, 10_000, 300),
+		f.pay(keys[1], state.Address{5}, 11, 20, 10_000, 1),
+		f.pay(poor, state.Address{5}, 10, 20, 10_000, 1),
+		f.pay(poor, state.Address{5}, 11, 20, 10_000, 2),
+		f.withdraw(state.Address{7}, 0, 20, 10_000),
 	}
 	p := New(f.v, parent, 1<<20)
 	for _, tx := range txs {
@@ -378,10 +378,10 @@ func TestCandidatesOldestFirst(t *testing.T) {
 	v, keys := f.fund(t, 100_000, 100_000)
 	p := New(f.v, v, 1<<20)
 	for _, tx := range []*transaction.Transfer{
-		f.pay(keys[0], state.Address{5}, 30, 20, 1000, 9),
-		f.pay(keys[1], state.Address{5}, 10, 20, 1000, 5),
-		f.pay(keys[0], state.Address{5}, 10, 20, 1000, 1),
-		f.pay(keys[0], state.Address{5}, 20, 20, 1000, 7),
+		f.pay(keys[0], state.Address{5}, 30, 20, 10_000, 9),
+		f.pay(keys[1], state.Address{5}, 10, 20, 10_000, 5),
+		f.pay(keys[0], state.Address{5}, 10, 20, 10_000, 1),
+		f.pay(keys[0], state.Address{5}, 20, 20, 10_000, 7),
 	} {
 		expect(t, p.Add(tx, block.MinimumBlockInterval), validation.Valid, nil)
 	}
@@ -389,11 +389,11 @@ func TestCandidatesOldestFirst(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The fee order grants turns to senders 0, 0, 1, 0.
+	// Sender 0 waits for the turn of its oldest payment.
 	want := []struct {
 		key *identity.PrivateKey
 		ts  uint64
-	}{{keys[0], 10}, {keys[0], 20}, {keys[1], 10}, {keys[0], 30}}
+	}{{keys[1], 10}, {keys[0], 10}, {keys[0], 20}, {keys[0], 30}}
 	for _, w := range want {
 		tx := must(c.Next(false)).(*transaction.Transfer)
 		if tx.SenderPublicKey != w.key.PublicKey() || tx.Timestamp != w.ts {
@@ -402,6 +402,44 @@ func TestCandidatesOldestFirst(t *testing.T) {
 	}
 	if tx, err := c.Next(false); tx != nil || err != nil {
 		t.Fatal("repeated candidate")
+	}
+}
+
+// A payment without funds holds back nothing that the sender can pay and gives
+// no priority to the older ones, whatever its fee.
+func TestCandidatesUnfundedPriority(t *testing.T) {
+	f := setup()
+	v, keys := f.fund(t, 50_000, 100_000)
+	p := New(f.v, v, 1<<20)
+	for _, x := range []struct {
+		key       *identity.PrivateKey
+		ts        uint64
+		value     int64
+		fee       int64
+		admission validation.Status
+	}{
+		{keys[0], 10, 10_000, 1, validation.Valid},
+		{keys[0], 20, 1_000_000, 10_000, validation.PendingFunding},
+		{keys[0], 30, 10_000, 6, validation.Valid},
+		{keys[1], 10, 1_000_000, 2, validation.PendingFunding},
+		{keys[1], 20, 10_000, 8, validation.Valid},
+	} {
+		if r := p.Add(f.pay(x.key, state.Address{5}, x.ts, 20, x.value, x.fee), block.MinimumBlockInterval); r.Status != x.admission {
+			t.Fatal(r)
+		}
+	}
+	c, _, err := p.Candidates(v.Tip())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []struct {
+		key *identity.PrivateKey
+		ts  uint64
+	}{{keys[1], 20}, {keys[1], 10}, {keys[0], 10}, {keys[0], 20}, {keys[0], 30}} {
+		tx := must(c.Next(false)).(*transaction.Transfer)
+		if tx.SenderPublicKey != w.key.PublicKey() || tx.Timestamp != w.ts {
+			t.Fatal("unexpected order", tx.Timestamp, w.ts)
+		}
 	}
 }
 
@@ -427,7 +465,7 @@ func TestReinsertionWindow(t *testing.T) {
 				t.Fatal("wrong classification", c, s)
 			}
 		}
-		tx := f.withdraw(state.Address{7}, 0, c.until, 1000)
+		tx := f.withdraw(state.Address{7}, 0, c.until, 10_000)
 		p := New(f.v, v, 1<<20)
 		e := newEntry(f.hash(tx), tx, must(transaction.Marshal(tx)), 1)
 		p.Reinsert(tx, 0)
@@ -447,8 +485,8 @@ func TestReinsertAfterCapacity(t *testing.T) {
 	v, keys := f.fund(t, 100_000, 100_000)
 	now := uint64(1000)
 	p := New(f.v, v, transferEntrySize)
-	first := f.pay(keys[0], state.Address{5}, 10, 20, 1000, 50)
-	second := f.pay(keys[1], state.Address{5}, 10, 20, 1000, 50)
+	first := f.pay(keys[0], state.Address{5}, 10, 20, 10_000, 50)
+	second := f.pay(keys[1], state.Address{5}, 10, 20, 10_000, 50)
 	p.Reinsert(first, now)
 	p.Reinsert(second, now)
 	p.Reinsert(second, now)
@@ -499,16 +537,16 @@ func TestNetworkCopies(t *testing.T) {
 
 func TestConcurrentPool(t *testing.T) {
 	f := setup()
-	v, keys := f.fund(t, 20_000, 20_000, 20_000)
+	v, keys := f.fund(t, 200_000, 200_000, 200_000)
 	now := uint64(1000)
-	mined := f.pay(keys[0], state.Address{5}, 10, 20, 1000, 50)
+	mined := f.pay(keys[0], state.Address{5}, 10, 20, 10_000, 50)
 	child := f.next(t, v, mined)
 	p := New(f.v, v, 12*transferEntrySize)
 	var writers, readers sync.WaitGroup
 	for i, key := range keys {
 		var txs []*transaction.Transfer
 		for j := range uint64(12) {
-			txs = append(txs, f.pay(key, state.Address{5}, 10+j, 20, 1000, int64(50+(i+int(j))%7)))
+			txs = append(txs, f.pay(key, state.Address{5}, 10+j, 20, 10_000, int64(50+(i+int(j))%7)))
 		}
 		writers.Go(func() {
 			for _, tx := range txs {

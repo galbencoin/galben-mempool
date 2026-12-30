@@ -6,6 +6,7 @@ import (
 	"container/list"
 	"errors"
 	"math/big"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -582,14 +583,18 @@ func (e *entry) eligible(parent *state.View, now uint64) bool {
 	return !ok || e.timestamp > last.Timestamp
 }
 
-// Candidates reads immutable transaction bytes in priority order. Each turn
-// yields the oldest remaining entry of the same replay history, so a newer
-// payment never invalidates an older one that was left behind.
+// Candidates reads immutable transaction bytes in priority order. An entry
+// waits for the older ones of its replay history, so a newer payment neither
+// invalidates an older one that has funds nor raises its priority.
 // A single consumer advances the two independent cursors.
 type Candidates struct {
 	entries                []*entry
-	histories              map[slot][]*entry
 	transfers, withdrawals int
+}
+
+type rankedEntry struct {
+	*entry
+	index int
 }
 
 func (p *Pool) Candidates(parent state.Hash) (*Candidates, uint64, error) {
@@ -598,16 +603,43 @@ func (p *Pool) Candidates(parent state.Hash) (*Candidates, uint64, error) {
 		p.mu.Unlock()
 		return nil, 0, state.ErrParent
 	}
-	entries, revision := p.sorted(), p.revision
+	entries, revision, view := p.sorted(), p.revision, p.parent
 	p.mu.Unlock()
-	c := &Candidates{entries: entries, histories: make(map[slot][]*entry)}
-	for _, e := range entries {
-		c.histories[e.history()] = append(c.histories[e.history()], e)
+	return &Candidates{entries: inHistoryOrder(view, entries)}, revision, nil
+}
+
+// inHistoryOrder delays each entry until the turn of the older ones in its
+// replay history. A transfer that the sender can fund does not wait for older
+// ones that it cannot, since these may never become valid.
+func inHistoryOrder(parent *state.View, entries []*entry) []*entry {
+	histories := make(map[slot][]rankedEntry)
+	for i, e := range entries {
+		histories[e.history()] = append(histories[e.history()], rankedEntry{e, i})
 	}
-	for _, group := range c.histories {
+	turns := make([][]*entry, len(entries))
+	for history, group := range histories {
 		sort.Slice(group, func(i, j int) bool { return group[i].timestamp < group[j].timestamp })
+		var left *big.Int
+		if !history.withdrawal {
+			left = parent.NextFunds(history.address)
+		}
+		// Latest turns given to a funded entry and to any entry.
+		var funded, last int
+		for _, e := range group {
+			turn := &funded
+			if left != nil {
+				if left.Cmp(e.cost) < 0 {
+					turn = &last
+				} else {
+					left.Sub(left, e.cost)
+				}
+			}
+			*turn = max(*turn, e.index)
+			last = max(last, *turn)
+			turns[*turn] = append(turns[*turn], e.entry)
+		}
 	}
-	return c, revision, nil
+	return slices.Concat(turns...)
 }
 
 // All entries sharing a replay history map to the same key.
@@ -622,9 +654,7 @@ func (c *Candidates) Next(withdrawal bool) (transaction.Transaction, error) {
 		e := c.entries[*i]
 		(*i)++
 		if e.withdrawal == withdrawal {
-			group := c.histories[e.history()]
-			c.histories[e.history()] = group[1:]
-			return transaction.Unmarshal(group[0].raw)
+			return transaction.Unmarshal(e.raw)
 		}
 	}
 	return nil, nil
