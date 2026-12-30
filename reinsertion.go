@@ -31,7 +31,7 @@ func admitted(r validation.Result) bool {
 	return r.Status == validation.Valid || r.Status == validation.PendingFunding || r.Status == validation.Duplicate
 }
 
-// CheckValidity reports both ends of the inclusion window with one error.
+// Errors from both ends of the inclusion window match ErrValidity.
 func (p *Pool) outsideWindow(until uint64) {
 	if p.parent.Height() >= until {
 		p.reinsertion.Expired++
