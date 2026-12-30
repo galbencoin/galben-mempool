@@ -8,6 +8,8 @@ import (
 	"sort"
 )
 
+// Raw returns a copy of the encoded transaction, or nil if it is not in the
+// pool.
 func (p *Pool) Raw(id state.ID) []byte {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -26,6 +28,7 @@ func (p *Pool) PendingFunding(id state.ID) bool {
 }
 
 // Pagination is independent of compact block matching.
+// index brings the sorted identifier list up to date. The caller holds p.mu.
 func (p *Pool) index() {
 	if p.pageIDs == nil {
 		p.pageIDs = make([]state.ID, 0, len(p.entries))
@@ -59,6 +62,9 @@ func (p *Pool) index() {
 	p.pageChanges = p.pageChanges[:0]
 	p.cache.PageUpdates++
 }
+
+// Page returns the identifiers that follow cursor in byte order, up to the
+// limit of one network message. An empty cursor starts from the beginning.
 func (p *Pool) Page(cursor []byte) []state.ID {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -66,6 +72,9 @@ func (p *Pool) Page(cursor []byte) []state.ID {
 	i := sort.Search(len(p.pageIDs), func(i int) bool { return bytes.Compare(p.pageIDs[i][:], cursor) > 0 })
 	return append([]state.ID(nil), p.pageIDs[i:min(i+p2p.MaxMempoolIDsPerMessage, len(p.pageIDs))]...)
 }
+
+// Match returns the transaction with the given short identifier. It returns
+// nil when two entries collide, because the match would be ambiguous.
 func (p *Pool) Match(k p2p.Short) []byte {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -75,6 +84,8 @@ func (p *Pool) Match(k p2p.Short) []byte {
 	return nil
 }
 
+// MatchBatch resolves several short identifiers under a single lock. The
+// result has one position per key, with nil for the missing ones.
 func (p *Pool) MatchBatch(keys []p2p.Short) [][]byte {
 	p.mu.RLock()
 	defer p.mu.RUnlock()

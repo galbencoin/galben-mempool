@@ -24,10 +24,75 @@ The pool is a local policy. It does not affect block validity.
 
 The fee is capped by the protocol. An account that can actually pay for enough transfers at the maximum fee can still fill the pool until they are mined. With the default 256 MiB that takes about 3.5 GLB in fees.
 
+## Flow
+
+```text
+Add(tx) -> private copy -> ValidateTransaction (no lock held)
+  -> replacement and funding rules
+  -> insert, evicting lower priority entries if needed
+  -> Valid, PendingFunding, Duplicate or ResourceLimit
+
+new tip -> Rebase(view, detached, now)
+  -> drop expired and replayed entries -> assign funds again -> readmit detached
+
+mining  -> Candidates(tip) -> Next(false) for transfers, Next(true) for withdrawals
+network -> Page, Raw, Match and MatchBatch
+```
+
+## Ports and adapters
+
+The pool has no interfaces. It receives the validator, the state view and the clock from its owner.
+
+| Module | Relation |
+| --- | --- |
+| `galben-validation` | Injected `Validator`, shared with the rest of the node |
+| `galben-state` | Current view, replaced by `Rebase` after each tip change |
+| `galben-config`, `galben-p2p` | Share for unfunded transfers, page size and short identifiers |
+| `galben-ledger` | Owns the pool. It calls `AddWithLock` with its own lock, so an admission cannot overlap a tip change. |
+| `galben-mining` | Reads `Candidates` and the revision |
+| `galben-p2p-service` | Uses the pool through the ledger to answer peers and rebuild compact blocks |
+
+## Example
+
+```go
+package mempool_test
+
+import (
+	"time"
+
+	"galben.org/node/internal/mempool"
+	"galben.org/node/internal/state"
+	"galben.org/node/internal/transaction"
+	"galben.org/node/internal/validation"
+)
+
+// admit creates a 64 MiB pool and tries to add one signed transaction.
+func admit(view *state.View, tx transaction.Transaction) (validation.Status, error) {
+	v, err := validation.New(validation.DefaultLimits())
+	if err != nil {
+		return validation.Invalid, err
+	}
+	pool := mempool.New(v, view, 64<<20)
+	r := pool.Add(tx, uint64(time.Now().Unix()))
+	return r.Status, r.Err
+}
+```
+
+`PendingFunding` means that the pool accepted the transaction, but the sender cannot pay for it yet.
+
 ## Requirements
 
 - Go 1.27.4 or later, as specified in `go.mod`.
 - The related Galben modules in sibling directories, using the shared Go workspace.
+
+## Build
+
+This is a library, so `go build` only checks that it compiles. Build it once for each profile:
+
+```sh
+go build ./...
+go build -tags=testnet ./...
+```
 
 ## Testing
 

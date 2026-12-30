@@ -11,6 +11,7 @@ import (
 	"galben.org/node/internal/validation"
 )
 
+// Limits of the retry queue and entries examined in each call.
 const (
 	maxRetryEntries = 4096
 	maxRetryBytes   = 16 << 20
@@ -27,6 +28,7 @@ type ReinsertionStats struct {
 	Waiting, WaitingBytes                                                                     uint64
 }
 
+// admitted reports whether the transaction ended up in the pool.
 func admitted(r validation.Result) bool {
 	return r.Status == validation.Valid || r.Status == validation.PendingFunding || r.Status == validation.Duplicate
 }
@@ -40,6 +42,7 @@ func (p *Pool) outsideWindow(until uint64) {
 	}
 }
 
+// validUntil returns the expiry height of an individual transaction.
 func validUntil(tx transaction.Transaction) uint64 {
 	switch x := tx.(type) {
 	case *transaction.Transfer:
@@ -52,6 +55,7 @@ func validUntil(tx transaction.Transaction) uint64 {
 	return 0
 }
 
+// record adds one reinsertion attempt to the statistics.
 func (p *Pool) record(r validation.Result, until uint64) {
 	s := &p.reinsertion
 	s.Attempts++
@@ -77,12 +81,14 @@ func (p *Pool) record(r validation.Result, until uint64) {
 	}
 }
 
+// ReinsertionStats returns the accumulated counters.
 func (p *Pool) ReinsertionStats() ReinsertionStats {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.reinsertion
 }
 
+// retryEntry is a detached transaction that waits for space in the pool.
 type retryEntry struct {
 	id              state.ID
 	raw             []byte
@@ -91,6 +97,8 @@ type retryEntry struct {
 	delay           time.Duration
 }
 
+// deferRetry schedules the next attempt. The delay doubles from one second to
+// one minute.
 func (r *retryEntry) deferRetry(revision uint64, clock time.Time) {
 	r.revision = revision
 	r.delay = min(time.Minute, max(time.Second, 2*r.delay))
@@ -118,6 +126,7 @@ func (p *Pool) enqueueRetry(e *entry, clock time.Time) {
 	s.WaitingBytes += e.size()
 }
 
+// removeRetry removes a transaction from the queue and releases its bytes.
 func (p *Pool) removeRetry(item *list.Element) {
 	r := p.retries.Remove(item).(*retryEntry)
 	delete(p.waiting, r.id)
@@ -133,6 +142,8 @@ func (p *Pool) RetryReinsertions(now uint64) {
 	p.retryReinsertions(now, time.Now())
 }
 
+// retryReinsertions examines one batch and moves each entry to the back, so
+// that all of them get their turn.
 func (p *Pool) retryReinsertions(now uint64, clock time.Time) {
 	for range min(retryBatch, p.retries.Len()) {
 		item := p.retries.Front()

@@ -5,6 +5,8 @@ import (
 	"math/big"
 )
 
+// Eviction indexes. An entry always belongs to the first one, and to the
+// others only while it is pending or if it is a withdrawal.
 const (
 	allEntries = iota
 	pendingEntries
@@ -18,17 +20,25 @@ type evictionIndex struct {
 	items []*entry
 }
 
+// These methods implement heap.Interface. The least competitive entry is at
+// the root, and each entry remembers its position so that it can be removed
+// directly.
 func (h *evictionIndex) Len() int           { return len(h.items) }
 func (h *evictionIndex) Less(i, j int) bool { return h.items[j].higher(h.items[i]) }
 func (h *evictionIndex) Swap(i, j int) {
 	h.items[i], h.items[j] = h.items[j], h.items[i]
 	h.items[i].positions[h.kind], h.items[j].positions[h.kind] = i, j
 }
+
+// Push adds an entry at the end. Use heap.Push instead of calling it.
 func (h *evictionIndex) Push(value any) {
 	e := value.(*entry)
 	e.positions[h.kind] = len(h.items)
 	h.items = append(h.items, e)
 }
+
+// Pop removes the last entry. Use heap.Pop or heap.Remove instead of calling
+// it.
 func (h *evictionIndex) Pop() any {
 	i := len(h.items) - 1
 	e := h.items[i]
@@ -36,6 +46,8 @@ func (h *evictionIndex) Pop() any {
 	h.items = h.items[:i]
 	return e
 }
+
+// updateIndex adds an entry to one eviction index or removes it.
 func (p *Pool) updateIndex(e *entry, kind int, add bool) {
 	h := &p.eviction[kind]
 	if add {
@@ -45,6 +57,9 @@ func (p *Pool) updateIndex(e *entry, kind int, add bool) {
 		heap.Remove(h, e.positions[kind])
 	}
 }
+
+// track adds or removes an entry in every index that applies to it, together
+// with the funds committed by its sender.
 func (p *Pool) track(e *entry, add bool) {
 	p.updateIndex(e, allEntries, add)
 	if e.pending {

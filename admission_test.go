@@ -1,3 +1,5 @@
+// Admission, replacement, funding and rebasing of the pool.
+
 package mempool
 
 import (

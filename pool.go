@@ -20,17 +20,24 @@ import (
 	"galben.org/node/internal/validation"
 )
 
+// ErrConflict reports a transaction that competes with an admitted one and
+// does not qualify as its replacement.
 var ErrConflict = errors.New("conflicting transaction or insufficient fee increase")
 
 // Minimum relative fee increase for a replacement.
 const replacementFeePercent = 10
 
+// slot identifies the position of a transaction in its replay history. Only
+// one transaction per slot can be included, so a second one must replace the
+// first.
 type slot struct {
 	address    state.Address
 	timestamp  uint64
 	withdrawal bool
 }
 
+// entry is an admitted transaction with the values needed to order and evict
+// it. Everything except positions and pending stays constant after admission.
 type entry struct {
 	positions [indexCount]int
 	slot
@@ -46,12 +53,20 @@ type entry struct {
 	turn uint64
 }
 
+// entrySize is the size charged to the pool budget, including a fixed
+// overhead.
 func entrySize(raw []byte) uint64 { return uint64(len(raw)) + 384 }
 func (e *entry) size() uint64     { return entrySize(e.raw) }
+
+// higher reports whether e has priority over other: larger fee, then earlier
+// arrival.
 func (e *entry) higher(other *entry) bool {
 	return e.fee > other.fee || e.fee == other.fee && e.order < other.order
 }
 
+// Pool is the set of admitted transactions for the tip in parent. All fields
+// are protected by mu. The rebase mutex serializes tip changes, and whoever
+// needs both locks takes rebase first.
 type Pool struct {
 	eviction                                           [indexCount]evictionIndex
 	rebase                                             sync.Mutex
@@ -74,16 +89,20 @@ type Pool struct {
 	reinsertion                                        ReinsertionStats
 }
 
+// New creates an empty pool. The limit is the memory budget in bytes.
 func New(v *validation.Validator, parent *state.View, limit uint64) *Pool {
 	return &Pool{short: make(map[p2p.Short][]*entry), validator: v, parent: parent, limit: limit, entries: make(map[state.ID]*entry), slots: make(map[slot]*entry), committed: make(map[state.Address]*big.Int)}
 }
 
+// Stats returns the number of entries, the budget used by all of them and by
+// the pending ones, and a revision that changes with every modification.
 func (p *Pool) Stats() (count int, used, pending, revision uint64) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return len(p.entries), p.used, p.pending, p.revision
 }
 
+// Add validates and admits a transaction received from a user or a peer.
 func (p *Pool) Add(tx transaction.Transaction, now uint64) validation.Result {
 	return p.AddWithLock(tx, now, nil)
 }
@@ -91,12 +110,14 @@ func (p *Pool) Add(tx transaction.Transaction, now uint64) validation.Result {
 // AddWithLock takes the optional publication lock before the pool lock only
 // for confirmation. Arrival order is independent of signature completion.
 func (p *Pool) AddWithLock(tx transaction.Transaction, now uint64, publication sync.Locker) validation.Result {
+	// Fix the parent and the arrival order before the slow part.
 	p.mu.Lock()
 	parent := p.parent
 	p.order++
 	order := p.order
 	p.mu.Unlock()
 
+	// Work on a private copy that the caller cannot modify later.
 	raw, err := transaction.Marshal(tx)
 	if err != nil {
 		return validation.Result{Err: err}
@@ -110,12 +131,14 @@ func (p *Pool) AddWithLock(tx transaction.Transaction, now uint64, publication s
 	if err != nil {
 		return validation.Result{Err: err}
 	}
+	// Skip the signature check for a transaction that is already in the pool.
 	p.mu.RLock()
 	duplicate := p.parent == parent && p.entries[id] != nil && p.waiting[id] == nil
 	p.mu.RUnlock()
 	if duplicate {
 		return validation.Result{Status: validation.Duplicate}
 	}
+	// Validate without holding any lock.
 	r := p.validator.ValidateTransaction(parent, owned, now)
 	var e *entry
 	if r.Status == validation.Valid || r.Status == validation.PendingFunding {
@@ -150,6 +173,8 @@ func (p *Pool) AddWithLock(tx transaction.Transaction, now uint64, publication s
 	if p.entries[id] != nil {
 		r = validation.Result{Status: validation.Duplicate}
 	} else if e != nil {
+		// The tip changed but the signature is still valid. Repeat only the
+		// checks that depend on the state.
 		if parent != p.parent {
 			r = e.recheck(p.parent, owned, now)
 		}
@@ -161,6 +186,8 @@ func (p *Pool) AddWithLock(tx transaction.Transaction, now uint64, publication s
 	return r
 }
 
+// finishAdmission removes a transaction from the retry queue once the pool
+// accepts it by another path.
 func (p *Pool) finishAdmission(id state.ID, r validation.Result) {
 	if waiting := p.waiting[id]; waiting != nil && admitted(r) {
 		p.removeRetry(waiting)
@@ -168,6 +195,8 @@ func (p *Pool) finishAdmission(id state.ID, r validation.Result) {
 	}
 }
 
+// recheck repeats the state checks against another parent, without the
+// signature.
 func (e *entry) recheck(parent *state.View, tx transaction.Transaction, now uint64) validation.Result {
 	if err := validation.CheckStandalone(parent, tx, now); err != nil {
 		return validation.Result{Err: err}
@@ -185,6 +214,8 @@ func (p *Pool) Reinsert(tx transaction.Transaction, now uint64) {
 	p.add(tx, now, true)
 }
 
+// add admits a transaction while holding p.mu. Detached transactions come
+// from a reverted block and are recorded in the reinsertion statistics.
 func (p *Pool) add(tx transaction.Transaction, now uint64, detached bool) validation.Result {
 	ctx := transaction.Context{ChainID: p.parent.Config().ChainID}
 	id, err := ctx.Hash(tx)
@@ -195,6 +226,7 @@ func (p *Pool) add(tx transaction.Transaction, now uint64, detached bool) valida
 		}
 		return r
 	}
+	// The transaction is already waiting for space.
 	waiting := p.waiting[id]
 	if detached && waiting != nil {
 		p.reinsertion.Coalesced++
@@ -209,6 +241,8 @@ func (p *Pool) add(tx transaction.Transaction, now uint64, detached bool) valida
 	return r
 }
 
+// admit validates and inserts a transaction. With retain, a transaction that
+// does not fit goes to the retry queue.
 func (p *Pool) admit(id state.ID, tx transaction.Transaction, now uint64, retain bool) validation.Result {
 	if p.entries[id] != nil {
 		return validation.Result{Status: validation.Duplicate}
@@ -224,6 +258,8 @@ func (p *Pool) admit(id state.ID, tx transaction.Transaction, now uint64, retain
 	return p.confirm(newEntry(id, tx, raw, p.order+1), r, retain)
 }
 
+// newEntry extracts the ordering and funding data from a validated
+// transaction.
 func newEntry(id state.ID, tx transaction.Transaction, raw []byte, order uint64) *entry {
 	e := &entry{shortID: p2p.ShortID(raw), id: id, raw: raw, order: order, turn: order}
 	switch x := tx.(type) {
@@ -267,14 +303,20 @@ func (p *Pool) funded(e, old *entry) bool {
 	return total.Cmp(p.parent.NextFunds(e.address)) <= 0
 }
 
+// confirm applies the replacement and funding rules and inserts the entry.
+// The caller holds p.mu.
 func (p *Pool) confirm(e *entry, r validation.Result, retain bool) validation.Result {
 	old := p.slots[e.slot]
 	if old != nil {
+		// Only the fee and the signature can change, and the increase must be
+		// enough.
 		if e.withdrawal || e.fee <= old.fee || e.fee < replacementFee(old.fee) || !transaction.SamePayment(e.raw, old.raw) {
 			return validation.Result{Err: ErrConflict}
 		}
 		e.turn = old.turn
 	}
+	// The payment is valid by itself but does not fit with the others of its
+	// sender.
 	if r.Status == validation.Valid && !e.withdrawal && !p.funded(e, old) {
 		r = validation.Result{Status: validation.PendingFunding, Err: state.ErrBalance}
 	}
@@ -296,12 +338,14 @@ type CacheStats struct {
 	Added, Removed, FundingChanges  uint64
 }
 
+// CacheStats returns the counters of the ordered views.
 func (p *Pool) CacheStats() CacheStats {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.cache
 }
 
+// orderChange is a pending addition or removal in an ordered view.
 type orderChange[T any] struct {
 	value T
 	add   bool
@@ -357,6 +401,7 @@ func mergeOrder[T any](base []T, changes []orderChange[T], size int, less func(T
 	return append(out, base...)
 }
 
+// priorityLess orders entries by priority, with the identifier as a tiebreak.
 func priorityLess(a, b *entry) bool {
 	if a.fee == b.fee && a.order == b.order {
 		return bytes.Compare(a.id[:], b.id[:]) < 0
@@ -364,6 +409,8 @@ func priorityLess(a, b *entry) bool {
 	return a.higher(b)
 }
 
+// sorted returns the entries by priority. It never modifies a list that it
+// has already returned.
 func (p *Pool) sorted() []*entry {
 	if p.priority == nil {
 		a := make([]*entry, 0, len(p.entries))
@@ -385,6 +432,7 @@ func (p *Pool) sorted() []*entry {
 }
 
 // Keep the remainder of the division without overflowing the product.
+// pendingLimit returns the bytes available for transfers without funds.
 func (p *Pool) pendingLimit() uint64 {
 	return p.limit/100*config.PendingFundingPercent + p.limit%100*config.PendingFundingPercent/100
 }
@@ -392,6 +440,7 @@ func (p *Pool) pendingLimit() uint64 {
 // Plan all evictions before altering the original set, including replacements.
 // Pending entries only evict each other and leave before any funded transfer.
 func (p *Pool) insert(e, old *entry) bool {
+	// Simulate the totals after the insertion.
 	used, pending, wd := p.used+e.size(), p.pending, p.withdrawals
 	if e.pending {
 		pending += e.size()
@@ -411,9 +460,12 @@ func (p *Pool) insert(e, old *entry) bool {
 			wd -= x.size()
 		}
 	}
+	// A replacement releases the space of the old payment first.
 	if old != nil {
 		remove(old)
 	}
+	// Release space until every quota is met. Each step evicts the least
+	// competitive entry of the quota that is exceeded.
 	capPending := p.pendingLimit()
 	capWD := p.limit / 10
 	funded := !e.pending && !e.withdrawal
@@ -427,6 +479,8 @@ func (p *Pool) insert(e, old *entry) bool {
 			kind = pendingEntries
 		}
 		a := p.eviction[kind].items
+		// The new entry cannot displace the remaining ones. Restore the
+		// indexes.
 		if len(a) == 0 || !e.higher(a[0]) && !(funded && a[0].pending) {
 			for _, x := range victims {
 				p.track(x, true)
@@ -435,6 +489,7 @@ func (p *Pool) insert(e, old *entry) bool {
 		}
 		remove(a[0])
 	}
+	// The insertion is certain now, so complete the evictions.
 	for _, x := range victims {
 		p.unlink(x)
 	}
@@ -448,6 +503,8 @@ func (p *Pool) insert(e, old *entry) bool {
 	return true
 }
 
+// unlink removes an entry from the lookup tables. It does not update the
+// eviction indexes or the totals.
 func (p *Pool) unlink(x *entry) {
 	p.membership(x, false)
 	bucket := p.short[x.shortID]
@@ -469,6 +526,7 @@ func (p *Pool) unlink(x *entry) {
 	delete(p.slots, x.slot)
 }
 
+// drop removes an entry from the pool completely.
 func (p *Pool) drop(e *entry) {
 	p.track(e, false)
 	p.unlink(e)
@@ -481,6 +539,9 @@ func (p *Pool) drop(e *entry) {
 	}
 }
 
+// Rebase moves the pool to a new tip. It discards the entries that are no
+// longer eligible, assigns the funds again and readmits the detached
+// transactions.
 func (p *Pool) Rebase(parent *state.View, detached []transaction.Transaction, now uint64) {
 	p.rebase.Lock()
 	defer p.rebase.Unlock()
@@ -530,6 +591,7 @@ func (p *Pool) Rebase(parent *state.View, detached []transaction.Transaction, no
 			}
 		}
 	}
+	// Discard the retries that cannot be included on the new branch.
 	for _, item := range p.waiting {
 		retry := item.Value.(*retryEntry)
 		outside := transaction.CheckValidity(parent.Height()+1, retry.until) != nil
@@ -595,11 +657,14 @@ type Candidates struct {
 	transfers, withdrawals int
 }
 
+// rankedEntry keeps the priority position of an entry while it is regrouped.
 type rankedEntry struct {
 	*entry
 	index int
 }
 
+// Candidates returns the entries for a block on top of parent. It fails with
+// state.ErrParent if the pool has moved to another tip.
 func (p *Pool) Candidates(parent state.Hash) (*Candidates, uint64, error) {
 	p.mu.Lock()
 	if parent != p.parent.Tip() {
@@ -619,6 +684,7 @@ func inHistoryOrder(parent *state.View, entries []*entry) []*entry {
 	for i, e := range entries {
 		histories[e.history()] = append(histories[e.history()], rankedEntry{e, i})
 	}
+	// Each position holds the entries released at that priority.
 	turns := make([][]*entry, len(entries))
 	for history, group := range histories {
 		sort.Slice(group, func(i, j int) bool { return group[i].timestamp < group[j].timestamp })
@@ -648,6 +714,8 @@ func inHistoryOrder(parent *state.View, entries []*entry) []*entry {
 // All entries sharing a replay history map to the same key.
 func (e *entry) history() slot { return slot{address: e.address, withdrawal: e.withdrawal} }
 
+// Next returns the next transfer or withdrawal, or nil when there are no
+// more.
 func (c *Candidates) Next(withdrawal bool) (transaction.Transaction, error) {
 	i := &c.transfers
 	if withdrawal {
