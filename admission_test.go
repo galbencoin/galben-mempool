@@ -41,9 +41,10 @@ type fixture struct {
 	v       *validation.Validator
 }
 
-func setup() fixture {
+func setup() fixture { return setupChain(block.ChainID{1}) }
+
+func setupChain(id block.ChainID) fixture {
 	key := must(identity.GenerateKey())
-	id := block.ChainID{1}
 	g := must(genesis.CreateGenesisBlock(id, 0, key))
 	cfg := protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: id, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 2, DifficultyGrowthInterval: 105120}}
 	view := must(genesis.InitializeGenesisState(cfg, must(g.MarshalBinary())))
@@ -219,6 +220,40 @@ func TestReplacementFee(t *testing.T) {
 	}
 }
 
+// Raising the fee of a payment must not give its funds to a newer one, nor
+// expose it to eviction as a payment that lacks funds.
+func TestReplacementKeepsFunding(t *testing.T) {
+	f := setup()
+	v, keys := f.fund(t, 30_000, 2_000_000)
+	now := uint64(block.MinimumBlockInterval)
+	pay := func(ts uint64, fee int64) *transaction.Transfer {
+		return f.pay(keys[0], state.Address{5}, ts, 20, 10_000, fee)
+	}
+	p := New(f.v, v, 40*transferEntrySize)
+	second, third := pay(11, 100), pay(12, 100)
+	expect(t, p.Add(pay(10, 100), now), validation.Valid, nil)
+	expect(t, p.Add(second, now), validation.Valid, nil)
+	expect(t, p.Add(third, now), validation.PendingFunding, state.ErrBalance)
+	var raised *transaction.Transfer
+	for _, fee := range []int64{1_000, transaction.MaximumFee - 100} {
+		raised = pay(10, fee)
+		expect(t, p.Add(raised, now), validation.Valid, nil)
+		p.Rebase(v, nil, now)
+		if p.PendingFunding(f.hash(raised)) || p.PendingFunding(f.hash(second)) || !p.PendingFunding(f.hash(third)) {
+			t.Fatal("replacement lost its funds at fee", fee)
+		}
+		checkPool(t, p)
+	}
+	// Cheaper funded payments fill the pool and evict only the unfunded one.
+	for i := uint64(0); p.pending != 0 || p.used+transferEntrySize <= p.limit; i++ {
+		expect(t, p.Add(f.pay(keys[1], state.Address{5}, 10+i, 20, 10_000, 2), now), validation.Valid, nil)
+	}
+	if p.Raw(f.hash(raised)) == nil || p.Raw(f.hash(second)) == nil || p.Raw(f.hash(third)) != nil {
+		t.Fatal("wrong payment evicted")
+	}
+	checkPool(t, p)
+}
+
 func TestSenderFunds(t *testing.T) {
 	f := setup()
 	v, keys := f.fund(t, 30_300)
@@ -370,6 +405,84 @@ func TestRebaseMatchesNewPool(t *testing.T) {
 	}
 	if _, _, err := p.Candidates(child.Tip()); !errors.Is(err, state.ErrParent) {
 		t.Fatal("stale candidates", err)
+	}
+}
+
+// A new tip can spend a genesis reserve or the timestamps of a recipient.
+func TestRebaseDropsWithdrawals(t *testing.T) {
+	f := setup()
+	parent := f.next(t, f.initial)
+	now := uint64(1000)
+	p := New(f.v, parent, 1<<20)
+	repeated := f.withdraw(state.Address{7}, 5, 20, 10_000)
+	excessive := f.withdraw(state.Address{8}, 0, 20, monetary.GenesisInitialAmount-10_000)
+	later := f.withdraw(state.Address{7}, 6, 20, 10_000)
+	remaining := f.withdraw(state.Address{9}, 0, 20, monetary.GenesisInitialAmount-20_000)
+	for _, tx := range []transaction.Transaction{repeated, excessive, later, remaining} {
+		expect(t, p.Add(tx, now), validation.Valid, nil)
+	}
+	p.Rebase(f.next(t, parent, f.withdraw(state.Address{7}, 5, 20, 20_000)), nil, now)
+	if len(p.entries) != 2 || p.Raw(f.hash(later)) == nil || p.Raw(f.hash(remaining)) == nil {
+		t.Fatal("wrong withdrawals kept", len(p.entries))
+	}
+	checkPool(t, p)
+}
+
+// rebaseLock changes the tip between the validation and the confirmation of
+// one admission.
+type rebaseLock struct {
+	p      *Pool
+	parent *state.View
+	now    uint64
+}
+
+func (l rebaseLock) Lock()   { l.p.Rebase(l.parent, nil, l.now) }
+func (l rebaseLock) Unlock() {}
+
+// The result always belongs to the tip that is active at confirmation, even if
+// the payment was accepted or rejected for the previous one.
+func TestAdmissionDuringTipChange(t *testing.T) {
+	f := setup()
+	parent, keys := f.fund(t, 50_000)
+	now := uint64(1000)
+	to := state.Address{5}
+	poor := must(identity.GenerateKey())
+	mined := f.pay(keys[0], identity.DeriveAddress(poor.PublicKey()), 10, 20, 20_000, 1)
+	child := f.next(t, parent, mined)
+	foreign := setupChain(block.ChainID{2})
+	other := foreign.next(t, foreign.initial)
+	early := parent.Height() + 1 + transaction.MaxTransactionValidityBlocks
+	for _, tc := range []struct {
+		name         string
+		tx           transaction.Transaction
+		before, next *state.View
+		status       validation.Status
+		err          error
+	}{
+		{"still valid", f.pay(keys[0], to, 11, 20, 10_000, 1), parent, child, validation.Valid, nil},
+		{"included in the new tip", mined, parent, child, validation.Invalid, state.ErrHistory},
+		{"funds spent by the new tip", f.pay(keys[0], to, 11, 20, 40_000, 1), parent, child, validation.PendingFunding, state.ErrBalance},
+		{"funds received from the new tip", f.pay(poor, to, 11, 20, 10_000, 1), parent, child, validation.Valid, nil},
+		{"eligible from the new tip", f.pay(keys[0], to, 11, early, 10_000, 1), parent, child, validation.Valid, nil},
+		{"no longer eligible", f.pay(keys[0], to, 11, early, 10_000, 1), child, parent, validation.Invalid, transaction.ErrNotYetEligible},
+		{"rejected before for another reason", f.pay(keys[0], to, 10, early, 10_000, 1), parent, child, validation.Invalid, state.ErrHistory},
+		{"withdrawal", f.withdraw(state.Address{7}, 0, 20, 10_000), parent, child, validation.Valid, nil},
+		{"signed for another chain", f.pay(keys[0], to, 11, 20, 10_000, 1), parent, other, validation.Invalid, identity.ErrSignature},
+		{"reserve of another chain", f.withdraw(state.Address{7}, 0, 20, 10_000), parent, other, validation.Invalid, state.ErrReserve},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := New(f.v, tc.before, 1<<20)
+			r := p.AddWithLock(tc.tx, now, rebaseLock{p, tc.next, now})
+			expect(t, r, tc.status, tc.err)
+			want := 0
+			if tc.err == nil || tc.status == validation.PendingFunding {
+				want = 1
+			}
+			if len(p.entries) != want || want == 1 && p.PendingFunding(f.hash(tc.tx)) != (tc.status == validation.PendingFunding) {
+				t.Fatal("pool differs from the result", len(p.entries))
+			}
+			checkPool(t, p)
+		})
 	}
 }
 

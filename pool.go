@@ -42,6 +42,8 @@ type entry struct {
 	source     state.ID
 	cost       *big.Int
 	shortID    p2p.Short
+	// Turn to receive the funds of the sender. A replacement inherits it.
+	turn uint64
 }
 
 func entrySize(raw []byte) uint64 { return uint64(len(raw)) + 384 }
@@ -223,7 +225,7 @@ func (p *Pool) admit(id state.ID, tx transaction.Transaction, now uint64, retain
 }
 
 func newEntry(id state.ID, tx transaction.Transaction, raw []byte, order uint64) *entry {
-	e := &entry{shortID: p2p.ShortID(raw), id: id, raw: raw, order: order}
+	e := &entry{shortID: p2p.ShortID(raw), id: id, raw: raw, order: order, turn: order}
 	switch x := tx.(type) {
 	case *transaction.Transfer:
 		e.until = x.ValidUntilHeight
@@ -271,6 +273,7 @@ func (p *Pool) confirm(e *entry, r validation.Result, retain bool) validation.Re
 		if e.withdrawal || e.fee <= old.fee || e.fee < replacementFee(old.fee) || !transaction.SamePayment(e.raw, old.raw) {
 			return validation.Result{Err: ErrConflict}
 		}
+		e.turn = old.turn
 	}
 	if r.Status == validation.Valid && !e.withdrawal && !p.funded(e, old) {
 		r = validation.Result{Status: validation.PendingFunding, Err: state.ErrBalance}
@@ -496,7 +499,7 @@ func (p *Pool) Rebase(parent *state.View, detached []transaction.Transaction, no
 		}
 	}
 	// Assign the funds of each sender in arrival order, as admission does.
-	sort.Slice(transfers, func(i, j int) bool { return transfers[i].order < transfers[j].order })
+	sort.Slice(transfers, func(i, j int) bool { return transfers[i].turn < transfers[j].turn })
 	funds := make(map[state.Address]*big.Int)
 	for _, e := range transfers {
 		left := funds[e.address]
