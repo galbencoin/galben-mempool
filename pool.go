@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"container/list"
 	"errors"
+	"log/slog"
 	"math/big"
 	"slices"
 	"sort"
@@ -87,6 +88,7 @@ type Pool struct {
 	waiting                                            map[state.ID]*list.Element
 	retries                                            list.List
 	reinsertion                                        ReinsertionStats
+	logger                                             *slog.Logger
 }
 
 // New creates an empty pool. The limit is the memory budget in bytes.
@@ -105,7 +107,9 @@ func (p *Pool) Stats() (count int, used, pending, revision uint64) {
 // AddWithLock validates and admits a transaction received from a user or a
 // peer. It takes the optional publication lock before the pool lock only for
 // confirmation. Arrival order is independent of signature completion.
-func (p *Pool) AddWithLock(tx transaction.Transaction, now uint64, publication sync.Locker) validation.Result {
+func (p *Pool) AddWithLock(tx transaction.Transaction, now uint64, publication sync.Locker) (result validation.Result) {
+	// Run after every lock has been released.
+	defer func() { p.logAdmission(result) }()
 	// Fix the parent and the arrival order before the slow part.
 	p.mu.Lock()
 	parent := p.parent
@@ -489,6 +493,13 @@ func (p *Pool) insert(e, old *entry) bool {
 	p.entries[e.id] = e
 	p.slots[e.slot] = e
 	p.revision++
+	if old != nil {
+		p.log().Debug("[mempool] Transaction replaced", "transactions", len(p.entries), "used_bytes", p.used, "limit_bytes", p.limit)
+		victims = victims[1:]
+	}
+	if len(victims) != 0 {
+		p.log().Debug("[mempool] Transactions evicted", "evicted", len(victims), "transactions", len(p.entries), "used_bytes", p.used, "limit_bytes", p.limit)
+	}
 	return true
 }
 
@@ -540,6 +551,11 @@ func (p *Pool) Rebase(parent *state.View, detached []transaction.Transaction, no
 	p.parent = parent
 	p.revision++
 	capacity := validation.StandaloneCapacity(parent)
+	before := len(p.entries)
+	defer func() {
+		p.log().Debug("[mempool] Pool moved to a new tip", "height", parent.Height(), "transactions", len(p.entries), "previous_transactions", before,
+			"used_bytes", p.used, "pending_bytes", p.pending, "waiting_reinsertion", p.reinsertion.Waiting)
+	}()
 	var transfers []*entry
 	for _, e := range p.entries {
 		if !sameChain || len(e.raw) > capacity || !e.eligible(parent, now) {

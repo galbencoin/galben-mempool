@@ -41,7 +41,7 @@ network -> Page, Raw and MatchBatch
 
 ## Ports and adapters
 
-The pool has no interfaces. It receives the validator, the state view and the clock from its owner.
+The pool has no interfaces. It receives the validator, the state view and the clock from its owner. `NewWithLogger` also accepts a `*slog.Logger` for the `[mempool]` messages, which never identify a transaction.
 
 | Module | Relation |
 | --- | --- |

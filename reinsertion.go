@@ -145,6 +145,12 @@ func (p *Pool) RetryReinsertions(now uint64) {
 // retryReinsertions examines one batch and moves each entry to the back, so
 // that all of them get their turn.
 func (p *Pool) retryReinsertions(now uint64, clock time.Time) {
+	before := p.reinsertion
+	defer func() {
+		if tried := p.reinsertion.Retries - before.Retries; tried != 0 {
+			p.log().Debug("[mempool] Detached transactions retried", "tried", tried, "recovered", p.reinsertion.Recovered-before.Recovered, "waiting", p.reinsertion.Waiting)
+		}
+	}()
 	for range min(retryBatch, p.retries.Len()) {
 		item := p.retries.Front()
 		r := item.Value.(*retryEntry)
