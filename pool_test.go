@@ -72,11 +72,11 @@ func TestShortCollision(t *testing.T) {
 	p := New(nil, nil, 10000)
 	a := &entry{id: state.ID{1}, raw: []byte{1}, fee: 1, cost: new(big.Int)}
 	b := &entry{id: state.ID{2}, raw: []byte{2}, fee: 2, slot: slot{timestamp: 1}, cost: new(big.Int)}
-	if !p.insert(a, nil) || !p.insert(b, nil) || p.Match(a.shortID) != nil {
+	if !p.insert(a, nil) || !p.insert(b, nil) || p.MatchBatch([]p2p.Short{a.shortID})[0] != nil {
 		t.Fatal("ambiguous match")
 	}
 	c := &entry{id: state.ID{3}, raw: []byte{3}, fee: 3, shortID: [8]byte{1}, slot: b.slot, cost: new(big.Int)}
-	if !p.insert(c, b) || len(p.Match(a.shortID)) != 1 || p.pageIDs != nil {
+	if !p.insert(c, b) || len(p.MatchBatch([]p2p.Short{a.shortID})[0]) != 1 || p.pageIDs != nil {
 		t.Fatal("collision removal or eager page sort")
 	}
 }
@@ -87,8 +87,9 @@ func BenchmarkShortMatch(b *testing.B) {
 		id := state.ID{byte(i), byte(i >> 8)}
 		p.insert(&entry{id: id, shortID: [8]byte{byte(i), byte(i >> 8)}, raw: []byte{1}, slot: slot{timestamp: uint64(i)}, cost: new(big.Int)}, nil)
 	}
+	keys := []p2p.Short{{2}}
 	for b.Loop() {
-		p.Match([8]byte{2})
+		p.MatchBatch(keys)
 	}
 }
 
@@ -104,12 +105,12 @@ func TestEvictionRollback(t *testing.T) {
 	}
 	page := p.Page(nil)
 	priority := slices.Clone(p.sorted())
-	stats := p.CacheStats()
+	stats := p.cache
 	old := p.entries[state.ID{2}]
 	if p.insert(makeEntry(5, 3, 1500), old) {
 		t.Fatal("evicted a higher priority entry")
 	}
-	if !slices.Equal(page, p.Page(nil)) || !slices.Equal(priority, p.sorted()) || stats != p.CacheStats() || p.pending != 2000 || p.used != 2000 {
+	if !slices.Equal(page, p.Page(nil)) || !slices.Equal(priority, p.sorted()) || stats != p.cache || p.pending != 2000 || p.used != 2000 {
 		t.Fatal("failed replacement changed caches or quotas")
 	}
 	for _, kind := range []int{allEntries, pendingEntries} {
@@ -224,7 +225,7 @@ func checkOrderedViews(t *testing.T, p *Pool) {
 		if e.withdrawal {
 			withdrawals += e.size()
 		}
-		if p.slots[e.slot] != e || !bytes.Equal(p.Match(e.shortID), e.raw) {
+		if p.slots[e.slot] != e || !bytes.Equal(p.MatchBatch([]p2p.Short{e.shortID})[0], e.raw) {
 			t.Fatal("stale slot or short ID")
 		}
 	}
@@ -273,7 +274,7 @@ func TestIndependentOrderedViews(t *testing.T) {
 		}
 	}
 	checkOrderedViews(t, p)
-	before := p.CacheStats()
+	before := p.cache
 	first := p.Page(nil)
 	saved := slices.Clone(first)
 	candidates := &Candidates{entries: p.sorted()}
@@ -285,7 +286,7 @@ func TestIndependentOrderedViews(t *testing.T) {
 	}
 	checkOrderedViews(t, p)
 	before.FundingChanges += 80
-	if p.CacheStats() != before {
+	if p.cache != before {
 		t.Fatal("funding changed an ordered view")
 	}
 	for i := range 60 {
@@ -317,7 +318,7 @@ func TestIndependentOrderedViews(t *testing.T) {
 	if !slices.Equal(candidates.entries, original) || !slices.Equal(first, saved) {
 		t.Fatal("previously returned page or candidate list changed")
 	}
-	after := p.CacheStats()
+	after := p.cache
 	if after.PageBuilds != 1 || after.PriorityBuilds != 1 || after.PageUpdates == 0 || after.PriorityUpdates == 0 {
 		t.Fatal("unexpected rebuilds", after)
 	}
@@ -355,7 +356,7 @@ func BenchmarkOrderedViews(b *testing.B) {
 				p.index()
 				p.sorted()
 			}
-			start := p.CacheStats()
+			start := p.cache
 			order := uint64(count)
 			b.ReportAllocs()
 			for b.Loop() {
@@ -384,7 +385,7 @@ func BenchmarkOrderedViews(b *testing.B) {
 					p.sorted()
 				}
 			}
-			end := p.CacheStats()
+			end := p.cache
 			b.ReportMetric(float64(end.PageBuilds-start.PageBuilds)/float64(b.N), "page-sorts/op")
 			b.ReportMetric(float64(end.PriorityBuilds-start.PriorityBuilds)/float64(b.N), "priority-sorts/op")
 			b.ReportMetric(float64(end.PageUpdates-start.PageUpdates)/float64(b.N), "page-updates/op")

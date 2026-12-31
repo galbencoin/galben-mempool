@@ -73,19 +73,9 @@ func (p *Pool) Page(cursor []byte) []state.ID {
 	return append([]state.ID(nil), p.pageIDs[i:min(i+p2p.MaxMempoolIDsPerMessage, len(p.pageIDs))]...)
 }
 
-// Match returns the transaction with the given short identifier. It returns
-// nil when two entries collide, because the match would be ambiguous.
-func (p *Pool) Match(k p2p.Short) []byte {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if bucket := p.short[k]; len(bucket) == 1 {
-		return bytes.Clone(bucket[0].raw)
-	}
-	return nil
-}
-
 // MatchBatch resolves several short identifiers under a single lock. The
-// result has one position per key, with nil for the missing ones.
+// result has one position per key, with nil for the missing ones. It is also
+// nil when two entries collide, because the match would be ambiguous.
 func (p *Pool) MatchBatch(keys []p2p.Short) [][]byte {
 	p.mu.RLock()
 	defer p.mu.RUnlock()

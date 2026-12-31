@@ -102,13 +102,9 @@ func (p *Pool) Stats() (count int, used, pending, revision uint64) {
 	return len(p.entries), p.used, p.pending, p.revision
 }
 
-// Add validates and admits a transaction received from a user or a peer.
-func (p *Pool) Add(tx transaction.Transaction, now uint64) validation.Result {
-	return p.AddWithLock(tx, now, nil)
-}
-
-// AddWithLock takes the optional publication lock before the pool lock only
-// for confirmation. Arrival order is independent of signature completion.
+// AddWithLock validates and admits a transaction received from a user or a
+// peer. It takes the optional publication lock before the pool lock only for
+// confirmation. Arrival order is independent of signature completion.
 func (p *Pool) AddWithLock(tx transaction.Transaction, now uint64, publication sync.Locker) validation.Result {
 	// Fix the parent and the arrival order before the slow part.
 	p.mu.Lock()
@@ -336,13 +332,6 @@ type CacheStats struct {
 	PageBuilds, PageUpdates         uint64
 	PriorityBuilds, PriorityUpdates uint64
 	Added, Removed, FundingChanges  uint64
-}
-
-// CacheStats returns the counters of the ordered views.
-func (p *Pool) CacheStats() CacheStats {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.cache
 }
 
 // orderChange is a pending addition or removal in an ordered view.

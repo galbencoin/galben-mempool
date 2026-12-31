@@ -27,7 +27,7 @@ The fee is capped by the protocol. An account that can actually pay for enough t
 ## Flow
 
 ```text
-Add(tx) -> private copy -> ValidateTransaction (no lock held)
+AddWithLock(tx) -> private copy -> ValidateTransaction (no lock held)
   -> replacement and funding rules
   -> insert, evicting lower priority entries if needed
   -> Valid, PendingFunding, Duplicate or ResourceLimit
@@ -36,7 +36,7 @@ new tip -> Rebase(view, detached, now)
   -> drop expired and replayed entries -> assign funds again -> readmit detached
 
 mining  -> Candidates(tip) -> Next(false) for transfers, Next(true) for withdrawals
-network -> Page, Raw, Match and MatchBatch
+network -> Page, Raw and MatchBatch
 ```
 
 ## Ports and adapters
@@ -73,7 +73,7 @@ func admit(view *state.View, tx transaction.Transaction) (validation.Status, err
 		return validation.Invalid, err
 	}
 	pool := mempool.New(v, view, 64<<20)
-	r := pool.Add(tx, uint64(time.Now().Unix()))
+	r := pool.AddWithLock(tx, uint64(time.Now().Unix()), nil)
 	return r.Status, r.Err
 }
 ```

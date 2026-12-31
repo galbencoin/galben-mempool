@@ -33,6 +33,11 @@ func must[T any](v T, err error) T {
 	return v
 }
 
+// Add admits a transaction without a publication lock.
+func (p *Pool) Add(tx transaction.Transaction, now uint64) validation.Result {
+	return p.AddWithLock(tx, now, nil)
+}
+
 func units(n int64) monetary.Amount { return must(monetary.FromUnits(big.NewInt(n))) }
 
 type fixture struct {
@@ -83,7 +88,7 @@ func (f fixture) next(t *testing.T, p *state.View, extra ...transaction.Transact
 	height := p.Height() + 1
 	prev, _ := p.Header(p.Height())
 	pk := f.key.PublicKey()
-	proof := must(asr.Generate(f.id, pk, height, p.Tip(), must(p.Ancestors())))
+	proof := must(asr.WindowSize(asr.N).Generate(f.id, pk, height, p.Tip(), must(p.Ancestors())))
 	fees := must(transaction.TotalFees(extra))
 	subsidy := must(monetary.BlockSubsidy(height, must(p.FeeHistory())))
 	reward := identity.Address{99}
@@ -641,7 +646,7 @@ func TestNetworkCopies(t *testing.T) {
 	}
 	raw := p.Raw(a.id)
 	got[0][0], raw[1] = 99, 99
-	if !bytes.Equal(got[3], []byte{1, 1}) || !bytes.Equal(p.Raw(a.id), []byte{1, 1}) || !bytes.Equal(p.Match(unique), []byte{1, 1}) || p.Raw(state.ID{200}) != nil {
+	if !bytes.Equal(got[3], []byte{1, 1}) || !bytes.Equal(p.Raw(a.id), []byte{1, 1}) || !bytes.Equal(p.MatchBatch(keys)[0], []byte{1, 1}) || p.Raw(state.ID{200}) != nil {
 		t.Fatal("shared bytes")
 	}
 	p.drop(c)
