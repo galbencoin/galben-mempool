@@ -15,7 +15,7 @@ require (
 
 require (
 	galben.org/node/internal/block v1.0.1-0.20270101015313-cbb207772e9b
-	galben.org/node/internal/config v1.0.1-0.20270101015529-65d86842a140
+	galben.org/node/internal/config v1.0.1-0.20270101155553-e4a0b36febcd
 	galben.org/node/internal/genesis v1.0.1-0.20270101015454-3a86a537820a
 	galben.org/node/internal/identity v1.0.1-0.20270101015053-b35555e48c38
 	galben.org/node/internal/monetary v1.0.1-0.20270101014800-dee34fb02609
